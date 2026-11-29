@@ -162,6 +162,10 @@ func TestAuthorizeRecordSweep(t *testing.T) {
 	})
 	p := n.peer(d, "192.168.0.2", true)
 	sar := p.ioSAR()
+	// The sweep takes longer than the default idle release of an IOSAR
+	// under the race detector: the longest activity timeout, and a touch
+	// per pass.
+	sar.AR.ActivityTimeoutFactor = 1000
 	if _, err := p.connect(sar); err != nil {
 		t.Fatal(err)
 	}
@@ -174,6 +178,7 @@ func TestAuthorizeRecordSweep(t *testing.T) {
 	ctx := context.WithValue(context.Background(), sourceKey{}, p.rc.Addr())
 	want := int64(0)
 	for _, s := range [][2]uint16{{0, 1}, {0, 0x8000}, {0, 0x8001}, {2, 1}} {
+		a.touch()
 		for i := range 0x10000 {
 			idx := pnio.Index(i)
 			if idx >= 0xC000 && s != [2]uint16{0, 1} {
