@@ -49,6 +49,29 @@ What the library retries by itself, and what it leaves to the application:
 | `*typed.SchemaError` | the schema `Version` and the `Issues` (line, path, message; at most 1000, `Truncated` beyond) of a document that is not valid against the GSDML schema of that version (`gsdml/typed`) | `ErrMalformed` |
 | `dcp.ErrInvalidName` | a station name that is not a valid NameOfStation | `ErrInvalidConfig` |
 
+## Refusals of a decision point
+
+What a decision returns selects the answer the peer gets; the error text
+stays local ([SECURITY.md](SECURITY.md#decision-points-of-the-application)).
+
+| Decision | Returns | The peer gets |
+|---|---|---|
+| `device.Config.Authorize`, Read or Write | a `*pnio.StatusError` (`device.RecordError(code1, code2)`) | that PNIORW status |
+| | any other error | "access denied" (DE/DF 80 B6 00) |
+| `device.Config.Authorize`, Connect or Control | a `*pnio.StatusError` | that status, with the service's ErrorCode |
+| | any other error | CMRPC "state conflict" (ErrorCode1 0x40, ErrorCode2 0x06) |
+| `dcp.Policy.Authorize` | a `*dcp.RefusalError` with a `Code` | that BlockError |
+| | any other error | "SET not possible by local reasons" |
+
+A decision that panics or calls `runtime.Goexit` refuses with
+`device.ErrDecisionFailed` (wrapped) on the device and the default BlockError
+on DCP; one that allows after its context ended or its AR closed refuses
+with `device.ErrLateDecision`. `device.Event.Err` carries the error the
+device refused with. A `Handler` method that panics or calls
+`runtime.Goexit` answers a Read "read error" (0xA0) and a Write "write
+error" (0xA1), aborts the AR from `PrmEnd` (reason `AbortUser`) and refuses
+a ResetToFactory with "SET not possible by local reasons".
+
 Three sentinels belong to a single package:
 
 | Sentinel | Meaning | Matches |

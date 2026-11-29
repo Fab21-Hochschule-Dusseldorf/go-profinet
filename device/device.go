@@ -25,6 +25,7 @@ import (
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/alarm"
 	"github.com/otfabric/go-profinet/dcp"
+	"github.com/otfabric/go-profinet/internal/guard"
 	"github.com/otfabric/go-profinet/l2"
 	"github.com/otfabric/go-profinet/l2/bridge"
 	"github.com/otfabric/go-profinet/lldp"
@@ -88,6 +89,26 @@ type Config struct {
 	// Handler receives the events and records the device does not handle
 	// itself. nil uses NopHandler.
 	Handler Handler
+	// Authorize decides, before the device carries it out, every Connect,
+	// record Read and Write (I&M, PDev, MRP and the device's own records
+	// included) and Control PrmBegin and PrmEnd that passed the device's
+	// own checks: nil allows, any other error refuses. It is supplemental:
+	// it can only refuse what the device would do. A *pnio.StatusError
+	// selects the status of the answer; any other error answers a Read or
+	// Write with "access denied" and a Connect or Control with CMRPC
+	// "state conflict". A decision that panics, ends its goroutine
+	// (runtime.Goexit), or allows after its context ended or its AR closed
+	// refuses. It runs on the RPC worker of the request, several at a
+	// time, and holds that worker while it runs (SECURITY.md lists what
+	// else it holds and what ends a grant). nil allows everything, as
+	// before. DCP Set has its own decision point, DCPPolicy.Authorize.
+	Authorize Authorizer
+	// Events receives the security-relevant facts of the device as typed
+	// events: each decision of Authorize, and each Connect it refused. It
+	// is called synchronously on the goroutine that observed the fact and
+	// must return at once; one that panics or ends its goroutine changes
+	// nothing. nil reports none.
+	Events func(Event)
 	// IM holds the initial I&M1 to I&M4 records.
 	IM IMData
 	// RejectSupervisorAR refuses IOSAR (device access) connections.
@@ -352,14 +373,19 @@ func New(cfg Config) (*Device, error) {
 	if log == nil {
 		log = profinet.NopLogger()
 	}
-	h := cfg.Handler
-	if h == nil {
-		h = NopHandler{}
+	// The application's callbacks run guarded: one that panics or ends its
+	// goroutine does not end the device's goroutine that called it
+	// (guarded.go). The defaults are the library's and run as they are.
+	var h Handler = NopHandler{}
+	if cfg.Handler != nil {
+		h = guardedHandler{cfg.Handler, log}
 	}
-	met := cfg.Metrics
-	if met == nil {
-		met = profinet.NopMetrics{}
+	var met profinet.Metrics = profinet.NopMetrics{}
+	if cfg.Metrics != nil {
+		met = guard.Metrics(cfg.Metrics, log, "device")
 	}
+	cfg.ApplyIP = guardApplyIP(cfg.ApplyIP)
+	cfg.SetDHCP = guardSetDHCP(cfg.SetDHCP)
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &Device{
 		cfg:        cfg,

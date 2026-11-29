@@ -123,7 +123,7 @@ func (a *ar) info() ARInfo {
 
 func (a *ar) infoLocked() ARInfo {
 	i := ARInfo{
-		UUID: a.uuid, Type: a.typ, SessionKey: a.sessionKey, State: a.state,
+		ID: a.seq, UUID: a.uuid, Type: a.typ, SessionKey: a.sessionKey, State: a.state,
 		ControllerMAC: a.ctrlMAC, ControllerAddr: a.ctrlAddr, ControllerName: a.ctrlName,
 		CycleNanos: int64(a.cycle), CloseReason: a.reason,
 		SendClockFactor: a.outTiming.SendClockFactor, ReductionRatio: a.outTiming.ReductionRatio,
@@ -483,6 +483,26 @@ func (d *Device) connect(ctx context.Context, from net.Addr, req *pnio.ConnectRe
 		}
 	}
 
+	// The application decides before anything of an AR this Connect
+	// replaces is touched and before the Connect holds a reservation.
+	asked, decided := (*ar)(nil), d.cfg.Authorize != nil
+	if decided {
+		d.mu.Lock()
+		asked = d.rerunOfLocked(arb)
+		d.mu.Unlock()
+		r := connectRequest(from, req, asked)
+		dctx, cancel := context.WithTimeout(ctx, time.Duration(arb.ActivityTimeoutFactor)*100*time.Millisecond)
+		err := d.authorize(dctx, nil, r)
+		cancel()
+		if err != nil {
+			err = serviceRefusal("connect", err)
+		}
+		d.decided(r, nil, serviceStatus(pnio.OpConnect, err), err)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	d.mu.Lock()
 	if d.closed || d.resetting {
 		d.mu.Unlock()
@@ -492,22 +512,11 @@ func (d *Device) connect(ctx context.Context, from net.Addr, req *pnio.ConnectRe
 		d.mu.Unlock()
 		return fail(pnio.Code1CMRPC, pnio.CMRPCStateConflict)
 	}
-	var rerun *ar
-	if old := d.ars[arb.ARUUID]; old != nil {
-		rerun = old
-	}
-	// An IO controller holds one IOCAR to a device: a new one from the same
-	// controller (initiator MAC and object) replaces the old one, which the
-	// device has not yet seen end (the controller lost it first). Without
-	// this the new AR would find its submodules locked by the old one
-	// until the old one timed out (shared device).
-	if rerun == nil && !iosar {
-		for _, a := range d.ars {
-			if a.typ != pnio.ARTypeIOSAR && a.ctrlMAC == arb.InitiatorMAC && a.ctrlObject == arb.InitiatorObject {
-				rerun = a
-				break
-			}
-		}
+	rerun := d.rerunOfLocked(arb)
+	if decided && rerun != asked {
+		// The decision was asked about another AR to replace.
+		d.mu.Unlock()
+		return fail(pnio.Code1CMRPC, pnio.CMRPCStateConflict)
 	}
 	// Connects in progress hold a reservation, so that concurrent ones
 	// cannot exceed MaxARs between this check and the insertion. Several

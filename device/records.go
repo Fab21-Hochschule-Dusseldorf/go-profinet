@@ -56,6 +56,22 @@ func (d *Device) readRecordData(ctx context.Context, a *ar, q pnio.ReadReq) ([]b
 	} else if !d.hasAPI(q.API) {
 		return nil, rwErr(pnio.RWInvalidArea)
 	}
+	// Every record the device would read from here on, its own included,
+	// is decided first.
+	if d.cfg.Authorize != nil {
+		r := Request{Op: OpRead, Source: sourceOf(ctx), Implicit: ctx.Value(implicitKey{}) != nil,
+			Record: RecordRequest{API: q.API, Slot: q.Slot, Subslot: q.Subslot, Index: q.Index, Length: q.Length}}
+		if a != nil {
+			r.AR = a.info()
+			r.Record.AR = r.AR
+		}
+		if err := d.authorize(ctx, a, r); err != nil {
+			err = recordRefusal(err)
+			d.decided(r, a, asStatus(err, false), err)
+			return nil, err
+		}
+		d.decided(r, a, pnio.Status{}, nil)
+	}
 	if b, ok, err := d.readPDev(q); ok {
 		return b, err
 	}
@@ -176,6 +192,17 @@ func (d *Device) writeRecordData(ctx context.Context, a *ar, q pnio.WriteReq, da
 		}
 	}
 	req := RecordRequest{AR: a.info(), API: q.API, Slot: q.Slot, Subslot: q.Subslot, Index: q.Index, Length: q.Length}
+	// Every record the device would write from here on, its own included,
+	// is decided first.
+	if d.cfg.Authorize != nil {
+		r := Request{Op: OpWrite, Source: sourceOf(ctx), AR: req.AR, Record: req, Data: append([]byte(nil), data...)}
+		if err := d.authorize(ctx, a, r); err != nil {
+			err = recordRefusal(err)
+			d.decided(r, a, asStatus(err, true), err)
+			return err
+		}
+		d.decided(r, a, pnio.Status{}, nil)
+	}
 	switch q.Index {
 	case pnio.IndexIM1, pnio.IndexIM2, pnio.IndexIM3, pnio.IndexIM4:
 		if !isDAP(q.Slot, q.Subslot) {

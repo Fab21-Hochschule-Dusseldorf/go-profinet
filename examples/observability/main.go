@@ -27,6 +27,25 @@ import (
 	"github.com/otfabric/go-profinet/vnet"
 )
 
+// Compile-time checks: the counters are a profinet.Metrics, authorize a
+// device decision point and the slog logger a FieldLogger, which the DCP
+// responder logs its audit events through.
+var (
+	_ profinet.Metrics     = (*counters)(nil)
+	_ device.Authorizer    = authorize
+	_ profinet.FieldLogger = profinet.NewSlogFieldLogger(slog.DiscardHandler)
+)
+
+// authorize is the device's decision point: writes only from the address
+// that made the AR's Connect. Both are claims of the network, not
+// authenticated identities (SECURITY.md).
+func authorize(_ context.Context, r device.Request) error {
+	if r.Op == device.OpWrite && r.Source.String() != r.AR.ControllerAddr.String() {
+		return errors.New("write from another host than the AR's controller")
+	}
+	return nil
+}
+
 // counters is a profinet.Metrics keeping labelled counters.
 type counters struct {
 	profinet.NopMetrics
@@ -107,7 +126,12 @@ func main() {
 	}
 	defer dn.Close()
 	dev, err := device.New(device.Config{Model: vnetenv.Model(), Mux: dn.Mux, StationName: "io-1", IP: vnetenv.Suite("192.168.0.10"),
-		ListenPacket: dn.Stack.ListenPacket, Metrics: dm})
+		ListenPacket: dn.Stack.ListenPacket, Metrics: dm, Authorize: authorize,
+		// The typed facts, counted by kind and operation: no identity goes
+		// into a label.
+		Events: func(e device.Event) {
+			dm.inc("events", "kind", e.Kind.String(), "op", e.Op.String(), "result", result(e.Err))
+		}})
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -24,6 +24,20 @@ const DefaultStoreKey = "device"
 
 DefaultStoreKey is the key of a device's state in its Config.Store.
 
+## Variables
+
+```go
+var ErrDecisionFailed = errors.New("device: decision failed")
+```
+
+ErrDecisionFailed is wrapped by the refusal of a decision that panicked or ended its goroutine (runtime.Goexit).
+
+```go
+var ErrLateDecision = errors.New("device: decision returned after its deadline or the end of its AR")
+```
+
+ErrLateDecision is the error of a decision that allowed after its context ended or after the AR it was asked for closed: the operation does not start.
+
 ## Functions
 
 ### func CanTransition
@@ -48,6 +62,10 @@ RecordError returns the error a Handler returns to answer a Read or Write with a
 
 ```go
 type ARInfo struct {
+	// ID numbers the ARs of the device: it is never reused while the
+	// device runs (an AR UUID is, by a rerun). It is the key of the AR in
+	// Event and Stats; zero for an AR that does not exist yet.
+	ID             uint64
 	UUID           rpc.UUID
 	Type           pnio.ARType
 	SessionKey     uint16
@@ -101,6 +119,23 @@ AR states. An IOCAR goes Parameterizing → AppReadyPending → Data; a PrmBegin
 func (s ARState) String() string
 ```
 
+### type ARStats
+
+```go
+type ARStats struct {
+	ID   uint64
+	UUID rpc.UUID
+	// Consumer counts the output frames of the controller: received,
+	// stale (cycle counter not advanced), malformed, from another source
+	// MAC address, and watchdog expiries.
+	Consumer rt.ConsumerStats
+	// Provider counts the input frames the device sent.
+	Provider rt.ProviderStats
+}
+```
+
+ARStats are the cyclic counters of one IOCAR.
+
 ### type Alarm
 
 ```go
@@ -121,6 +156,14 @@ type Alarm struct {
 ```
 
 Alarm is an alarm the application raises.
+
+### type Authorizer
+
+```go
+type Authorizer func(ctx context.Context, r Request) error
+```
+
+Authorizer decides an operation before the device carries it out: nil allows it, any other error refuses it. See [Config.Authorize](#func-config-authorize).
 
 ### type Config
 
@@ -163,6 +206,26 @@ type Config struct {
 	// Handler receives the events and records the device does not handle
 	// itself. nil uses NopHandler.
 	Handler Handler
+	// Authorize decides, before the device carries it out, every Connect,
+	// record Read and Write (I&M, PDev, MRP and the device's own records
+	// included) and Control PrmBegin and PrmEnd that passed the device's
+	// own checks: nil allows, any other error refuses. It is supplemental:
+	// it can only refuse what the device would do. A *pnio.StatusError
+	// selects the status of the answer; any other error answers a Read or
+	// Write with "access denied" and a Connect or Control with CMRPC
+	// "state conflict". A decision that panics, ends its goroutine
+	// (runtime.Goexit), or allows after its context ended or its AR closed
+	// refuses. It runs on the RPC worker of the request, several at a
+	// time, and holds that worker while it runs (SECURITY.md lists what
+	// else it holds and what ends a grant). nil allows everything, as
+	// before. DCP Set has its own decision point, DCPPolicy.Authorize.
+	Authorize Authorizer
+	// Events receives the security-relevant facts of the device as typed
+	// events: each decision of Authorize, and each Connect it refused. It
+	// is called synchronously on the goroutine that observed the fact and
+	// must return at once; one that panics or ends its goroutine changes
+	// nothing. nil reports none.
+	Events func(Event)
 	// IM holds the initial I&M1 to I&M4 records.
 	IM IMData
 	// RejectSupervisorAR refuses IOSAR (device access) connections.
@@ -324,6 +387,14 @@ func (d *Device) ARs() []ARInfo
 
 ARs returns the application relationships.
 
+#### func (Device) AbortAR
+
+```go
+func (d *Device) AbortAR(uuid rpc.UUID) error
+```
+
+AbortAR aborts an application relationship: the device tells its controller with an ERR PDU (reason pnio.AbortUser) and releases what the AR holds. It ends a grant of Config.Authorize. It returns an error matching profinet.ErrNotFound when the device has no such AR. It may be called from Handler methods, Config.Authorize and Config.Events.
+
 #### func (Device) AddDiagnosis
 
 ```go
@@ -440,6 +511,14 @@ func (d *Device) StationName() string
 
 StationName returns the current station name.
 
+#### func (Device) Stats
+
+```go
+func (d *Device) Stats() Stats
+```
+
+Stats returns the device's counters.
+
 #### func (Device) StoreError
 
 ```go
@@ -456,6 +535,68 @@ func (d *Device) SystemRedundancy() []SRState
 
 SystemRedundancy returns the AR sets (experimental).
 
+### type Event
+
+```go
+type Event struct {
+	Time time.Time
+	Kind EventKind
+	// Op is the operation (OpConnect for EventConnectRefused).
+	Op Operation
+	// Source is the network address of the request.
+	Source net.Addr
+	// ARUUID is the AR UUID the request names (claimed); ARID the
+	// device's identifier of that AR (ARInfo.ID), zero for a Connect and
+	// a ReadImplicit without an AR.
+	ARUUID rpc.UUID
+	ARID   uint64
+	// API, Slot, Subslot and Index address the record of OpRead and
+	// OpWrite.
+	API           uint32
+	Slot, Subslot uint16
+	Index         pnio.Index
+	// Status is the error status of a refusal: the answer the device
+	// builds. Zero when the operation was allowed.
+	Status pnio.Status
+	// Err is the refusal; nil when allowed. Its text is local: it is not
+	// sent to the peer.
+	Err error
+}
+```
+
+Event is a security-relevant fact of the device, for [Config.Events](#func-config-events).
+
+### type EventKind
+
+```go
+type EventKind uint8
+```
+
+EventKind is the kind of an [Event](#type-event).
+
+```go
+const (
+	// EventDecided: Config.Authorize decided an operation; Err is nil when
+	// it allowed it. The stage is "decided": whether the operation then
+	// took effect is another fact (Handler.StateChanged, the answer,
+	// Metrics.OnRecord).
+	EventDecided EventKind = iota + 1
+	// EventConnectRefused: the device built an error answer to a Connect
+	// (Status), for any reason: a malformed request, a limit such as
+	// MaxARs, a decision, a state conflict. The stage is "answer built":
+	// whether the controller received it is not known.
+	EventConnectRefused
+)
+```
+
+Event kinds.
+
+#### func (EventKind) String
+
+```go
+func (k EventKind) String() string
+```
+
 ### type Handler
 
 ```go
@@ -469,8 +610,8 @@ type Handler interface {
 	// WriteRecord writes a user or profile record (indices 0..0x7FFF and
 	// 0xB000..0xBFFF); the device answers writes of other indices it does
 	// not know with "invalid index". Writes of model.Records are validated
-	// (ReadOnly, Length) and stored by the device and then reported here
-	// with Modeled set; an error rejects the write.
+	// (ReadOnly, Length) by the device and reported here with Modeled set;
+	// nil stores them, an error rejects the write and stores nothing.
 	WriteRecord(ctx context.Context, r RecordRequest, data []byte) error
 
 	// PrmEnd reports the end of parameterization of an AR. When it
@@ -504,7 +645,9 @@ type Handler interface {
 
 Handler receives what the device leaves to the application. Every method is called on a device goroutine and should return promptly. Embed [NopHandler](#type-nophandler) to implement only some of them.
 
-The goroutines: ReadRecord and WriteRecord run on the workers of the RPC server, several at a time for different controllers; PrmEnd on a goroutine of its own; StateChanged on the goroutine that reports the transitions of the AR; AlarmAck on the alarm goroutine of the AR; Signal, ResetToFactory, NameChanged and IPChanged on the goroutine of the DCP responder. A method may call the methods of the Device that read or set its data (SetInput, Output, ARs, ...). It must not call Device.Close, which waits for these goroutines. A run-time failure in a method is not recovered.
+The goroutines: ReadRecord and WriteRecord run on the workers of the RPC server, several at a time for different controllers; PrmEnd on a goroutine of its own; StateChanged on the goroutine that reports the transitions of the AR; AlarmAck on the alarm goroutine of the AR; Signal, ResetToFactory, NameChanged and IPChanged on the goroutine of the DCP responder. A method may call the methods of the Device that read or set its data (SetInput, Output, ARs, ...). It must not call Device.Close, which waits for these goroutines.
+
+Each method of a configured Handler runs on a goroutine of its own while the device goroutine waits for it, so that a method that panics or ends its goroutine (runtime.Goexit) does not take the device goroutine with it. Such a method is logged and counts as a refusal where the method decides: ReadRecord and WriteRecord answer "read error" or "write error", PrmEnd aborts the AR as an error does, ResetToFactory answers BlockErrorSetNotPossible. Where it reports, the device goes on as if it had returned.
 
 ### type IMData
 
@@ -631,6 +774,38 @@ func (NopHandler) WriteRecord(_ context.Context, r RecordRequest, _ []byte) erro
 
 WriteRecord accepts writes of model records and rejects others with "invalid index".
 
+### type Operation
+
+```go
+type Operation uint8
+```
+
+Operation is a class of operation a controller or supervisor asks of the device, as [Config.Authorize](#func-config-authorize) sees it.
+
+```go
+const (
+	// OpConnect establishes an application relationship (IOCAR or IOSAR).
+	OpConnect Operation = iota + 1
+	// OpRead reads a record: Read in an AR, or ReadImplicit.
+	OpRead
+	// OpWrite writes a record; each item of a WriteMultiple is one OpWrite.
+	OpWrite
+	// OpPrmBegin is the Control PrmBegin of an AR in Data.
+	OpPrmBegin
+	// OpPrmEnd is the Control PrmEnd that ends parameterization, of the AR
+	// or of a submodule handed over to it (PrmEnd plug).
+	OpPrmEnd
+)
+```
+
+The operations the device asks Config.Authorize about.
+
+#### func (Operation) String
+
+```go
+func (o Operation) String() string
+```
+
 ### type RecordRequest
 
 ```go
@@ -646,12 +821,48 @@ type RecordRequest struct {
 	// accepts.
 	Length uint32
 	// Modeled reports a record of the model, which the device has
-	// already validated and stored when WriteRecord is called.
+	// already validated when WriteRecord is called; it stores the data
+	// when WriteRecord returns nil.
 	Modeled bool
 }
 ```
 
 RecordRequest identifies the record of a Read or Write.
+
+### type Request
+
+```go
+type Request struct {
+	Op Operation
+	// Source is the UDP address the RPC request came from: a network
+	// address, not verified.
+	Source net.Addr
+	// AR is the application relationship of the request. For OpConnect it
+	// is the one the Connect asks for: ID zero, State ARStateNone, the
+	// rest as the controller claims it. For the others it is the AR as the
+	// device holds it; the zero ARInfo for a ReadImplicit without a target
+	// AR.
+	AR ARInfo
+	// Replaces is, for OpConnect, the AR this Connect would end and take
+	// the place of (a rerun of the same AR UUID, or a new IOCAR from the
+	// same controller), as the device holds it when it asks; nil
+	// otherwise. Nothing of it has been touched yet.
+	Replaces *ARInfo
+	// Submodules are, for OpConnect, the submodules the Connect expects.
+	Submodules []SubmoduleRef
+	// Record is the record of OpRead and OpWrite (its AR field is the AR
+	// above).
+	Record RecordRequest
+	// Implicit marks an OpRead that came as a ReadImplicit.
+	Implicit bool
+	// Data is a copy of the record data of an OpWrite.
+	Data []byte
+}
+```
+
+Request describes an operation for an [Authorizer](#type-authorizer). It is a description: changing it changes nothing the device executes.
+
+Identity: PROFINET without a security class authenticates nobody (the device implements none). Source is a network address as the IP stack reports it; every field of AR that names the controller (UUID, SessionKey, ControllerMAC, ControllerName) is claimed by the peer.
 
 ### type SNMPConfig
 
@@ -706,3 +917,34 @@ SRState describes an AR set (experimental): its ARs by number and the primary's 
 ```go
 func (s SRState) String() string
 ```
+
+### type Stats
+
+```go
+type Stats struct {
+	// DCP are the counters of the DCP responder: malformed and ignored
+	// frames, refused and rate-limited requests.
+	DCP dcp.ResponderStats
+	// RPC are the counters of the RPC server: malformed and rejected
+	// requests, retransmissions, calls refused while busy.
+	RPC rpc.ServerStats
+	// UnknownFrames counts cyclic frames with a FrameID no AR consumes.
+	UnknownFrames uint64
+	// ARs are the counters of the open IOCARs.
+	ARs []ARStats
+}
+```
+
+Stats are the counters of a device ([Device.Stats](#func-device-stats)): what it received that it did not use, and what it refused. They are aggregate: none identifies one operation.
+
+### type SubmoduleRef
+
+```go
+type SubmoduleRef struct {
+	API                         uint32
+	Slot, Subslot               uint16
+	ModuleIdent, SubmoduleIdent uint32
+}
+```
+
+SubmoduleRef is a submodule a Connect expects.

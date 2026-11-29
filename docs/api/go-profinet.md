@@ -100,7 +100,7 @@ type ContextLogger interface {
 }
 ```
 
-ContextLogger extends [Logger](#type-logger) with context-aware structured logging, so that a handler can pick trace and span identifiers out of the context. When the Logger also implements ContextLogger, entries that belong to a request are logged with the context the request was called with.
+ContextLogger extends [Logger](#type-logger) with context-aware structured logging, so that a handler can pick trace and span identifiers out of the context. NewSlogLogger's result implements it. The library does not use it yet: it logs through the printf methods (and FieldLogger, above).
 
 ### type FieldLogger
 
@@ -118,7 +118,7 @@ type FieldLogger interface {
 }
 ```
 
-FieldLogger extends [Logger](#type-logger) with structured key-value logging. When the Logger given to a controller or device also implements FieldLogger, the library logs through it: every entry is a constant message plus fields such as "component", "station", "ar" and "error", instead of one formatted string. [NewSlogLogger](#func-newsloglogger) returns such a logger.
+FieldLogger extends [Logger](#type-logger) with structured key-value logging. [NewSlogLogger](#func-newsloglogger) returns such a logger. The library finds it by a type assertion on the configured Logger and uses it in one place today: the DCP responder logs each audit event (dcp.Policy.Audit) as the constant message "dcp audit" with the fields "source", "service", "outcome", "block", "qualifier" and "error". Every other entry is logged through the printf methods. A wrapper around a FieldLogger must implement FieldLogger itself to keep the fields.
 
 keysAndValues alternate string keys and values, as in log/slog.
 

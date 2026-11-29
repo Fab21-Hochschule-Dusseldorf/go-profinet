@@ -408,6 +408,36 @@ data (PACKET_AUXDATA).
 - The LLDP TTL of 21 s is p-net v2.0.0's (its release notes cite the
   PROFINET test specification, which go-profinet has not read).
 
+## Decision points and security-relevant facts
+
+The decision points and what they cover are in [SECURITY.md](SECURITY.md#decision-points-of-the-application);
+the facts in [OBSERVABILITY.md](OBSERVABILITY.md#security-relevant-facts).
+What has none, and why:
+
+| Class of operation | Decision point | Why |
+|---|---|---|
+| Release of an AR | none: it is always served for the AR's UUID and session key | it ends what the Connect granted; a refusal would keep only the AR's resources, until the controller's silence ends it |
+| DCP Identify, Get, Hello; the transaction brackets of a Set | none | DCP answers whoever asks; the brackets change nothing |
+| Cyclic frames | none per frame | decided with the Connect: the AR owns its submodules. Per frame the device compares the source MAC address, the cycle counter and the length with the AR and counts what it drops (`Device.Stats`); a callback per frame would cost time on the cyclic goroutines and could miss the watchdog |
+| Alarms and AlarmAcks of an AR | none | they belong to the AR the Connect granted; the protocol has no refusal for them |
+| ApplicationReady (device to controller) | `Handler.PrmEnd` on the device; none on the controller | the controller acknowledges the device's ApplicationReady of the AR it made |
+| What a controller sends (Connect, Read, Write, Control, DCP Set) | none: no allow-list of the operations the application may send | the application calls each one explicitly; a deployment that needs one table of what its components may issue wraps the calls |
+| SNMP | the read community (`SNMPConfig.Community`) | the agent is read-only |
+
+Exemptions inside a class: a request the device refuses itself (a
+malformed request, a slot or API the device does not have, a submodule
+another controller owns) is answered without asking `Config.Authorize`.
+
+The PROFINET security classes are not implemented, so every identity a
+decision sees is a claim or a network address, and a Read, Write or Control
+needs only the AR UUID (and for a Control the session key), both sent in
+clear by the protocol.
+
+`rpc.Server` does not guard its `rpc.Handler`: the device's handler is the
+library's, and guards the application's callbacks itself. An application
+that serves its own interface on an `rpc.Server` keeps its handler from
+panicking or calling `runtime.Goexit`.
+
 ## Verification
 
 - Interoperability is verified against four open PROFINET implementations
