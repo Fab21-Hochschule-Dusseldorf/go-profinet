@@ -431,7 +431,14 @@ func TestStatsAndKeys(t *testing.T) {
 	p := n.peer(d, "192.168.0.2", true)
 	req := p.ioCAR()
 	p.establish(req)
-	id := d.ARs()[0].ID
+	var id uint64
+	for _, a := range d.ARs() {
+		id = a.ID
+	}
+	// A device access AR has no cyclic counters.
+	if _, err := p.connect(p.ioSAR()); err != nil {
+		t.Fatal(err)
+	}
 	eventually(t, 2*time.Second, "provider frames", func() bool {
 		s := d.Stats()
 		return len(s.ARs) == 1 && s.ARs[0].ID == id && s.ARs[0].UUID == req.AR.ARUUID && s.ARs[0].Provider.Sent > 0
@@ -580,4 +587,76 @@ func TestHandlerGoexitKeepsDevice(t *testing.T) {
 	if err := p.rc.Write(ctx, req.AR.ARUUID, rec, []byte{0, 6}); err != nil {
 		t.Fatalf("next write: %v", err)
 	}
+}
+
+// TestAuthorizeRecordStatus: a *pnio.StatusError of the decision selects
+// the PNIORW status of a refused read.
+func TestAuthorizeRecordStatus(t *testing.T) {
+	n := newNet(t)
+	d, _ := n.device(nil, func(c *Config) {
+		c.Authorize = policy(func(r Request) error {
+			if r.Op == OpRead {
+				return RecordError(pnio.RWInvalidIndex, 7)
+			}
+			return nil
+		})
+	})
+	p := n.peer(d, "192.168.0.2", true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := p.rc.Read(ctx, rpc.UUID{}, controller.Record{Slot: 2, Subslot: 1, Index: 0x10}, 0)
+	wantStatus(t, err, pnio.RWInvalidIndex, 7)
+}
+
+// TestAuthorizeConnectReplacedMeanwhile: when another Connect of the same
+// AR UUID establishes the AR while a decision runs, the decided Connect
+// would replace an AR its decision was not asked about: it is refused, and
+// the other AR stays.
+func TestAuthorizeConnectReplacedMeanwhile(t *testing.T) {
+	n := newNet(t)
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	d, _ := n.device(nil, func(c *Config) {
+		c.Authorize = policy(func(r Request) error {
+			if r.Op == OpConnect && r.AR.SessionKey == 7 {
+				close(entered)
+				<-proceed
+			}
+			return nil
+		})
+	})
+	p1 := n.peer(d, "192.168.0.2", true)
+	p2 := n.peer(d, "192.168.0.3", true)
+	first := p1.ioSAR()
+	first.AR.SessionKey = 7
+	done := make(chan error, 1)
+	go func() {
+		_, err := p1.connect(first)
+		done <- err
+	}()
+	<-entered
+	second := p2.ioSAR()
+	second.AR.ARUUID = first.AR.ARUUID
+	if _, err := p2.connect(second); err != nil {
+		t.Fatal(err)
+	}
+	close(proceed)
+	wantStatus(t, <-done, pnio.Code1CMRPC, pnio.CMRPCStateConflict)
+	if ars := d.ARs(); len(ars) != 1 || ars[0].SessionKey != second.AR.SessionKey {
+		t.Fatalf("ARs %+v", ars)
+	}
+}
+
+// panicMetrics panics in every method.
+type panicMetrics struct{ profinet.NopMetrics }
+
+func (panicMetrics) OnStateChange(string, string, string, error) { panic("metrics") }
+func (panicMetrics) OnConnect(string, time.Duration, error)      { panic("metrics") }
+
+// TestMetricsFailureChangesNothing: a Metrics that panics on the
+// transitions and the Connect leaves the AR to reach Data.
+func TestMetricsFailureChangesNothing(t *testing.T) {
+	n := newNet(t)
+	d, _ := n.device(nil, func(c *Config) { c.Metrics = panicMetrics{} })
+	p := n.peer(d, "192.168.0.2", true)
+	p.establish(p.ioCAR())
 }

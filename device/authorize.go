@@ -271,11 +271,9 @@ func (d *Device) decided(r Request, a *ar, st pnio.Status, err error) {
 
 // emit hands an event to Config.Events; one that panics or ends its
 // goroutine changes nothing.
+// Callers check that Config.Events is set.
 func (d *Device) emit(e Event) {
 	f := d.cfg.Events
-	if f == nil {
-		return
-	}
 	e.Time = time.Now()
 	if err := guard.Call(func() { f(e) }); err != nil {
 		d.log.Warnf("device: Events: %v", err)
