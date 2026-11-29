@@ -20,9 +20,14 @@ type Logger interface {
 
 `profinet.NewSlogLogger(handler)` adapts a `log/slog` handler,
 `profinet.NewStdLogger(*log.Logger)` the standard logger and
-`profinet.NopLogger()` discards. A logger that also implements
-`profinet.FieldLogger` (`With`, `DebugKV`, …) or `profinet.ContextLogger`
-receives structured fields; `NewSlogFieldLogger` provides one.
+`profinet.NopLogger()` discards. The library finds
+`profinet.FieldLogger` (`With`, `DebugKV`, …) by a type assertion on the
+configured logger and uses it for the DCP audit event alone (message
+`dcp audit`, fields `source`, `service`, `outcome`, `block`, `qualifier`,
+`error`); every other entry goes through the printf methods.
+`NewSlogFieldLogger` provides one. A wrapper around such a logger must
+implement `FieldLogger` itself to keep the fields. `profinet.ContextLogger`
+is not used yet.
 
 | Level | What is logged |
 |-------|----------------|
@@ -40,13 +45,16 @@ they do not log per frame.
 `controller.Config.Metrics` and `device.Config.Metrics` take a
 `profinet.Metrics`; embed `profinet.NopMetrics` and implement the callbacks
 you need. They run synchronously on the protocol path and must not block.
+A configured Metrics runs on a goroutine of its own while the protocol
+goroutine waits for it: a method that panics or calls `runtime.Goexit` is
+logged and changes nothing the library does.
 
 | Callback | Controller | Device |
 |----------|------------|--------|
 | `OnStateChange(station, from, to, err)` | every lifecycle transition of a device (`Offline` … `Running`, `Stopped`), with the error of a failure | every AR transition (`Parameterizing` … `Data`, `Closed`) |
-| `OnConnect(station, d, err)` | a Connect answered or failed, with its round trip | a Connect from a controller answered (err: the refusal) |
+| `OnConnect(station, d, err)` | a Connect answered or failed, with its round trip | a Connect from a controller decided, before its answer is sent (err: the refusal) |
 | `OnAbort(station, err)` | an AR that ended without a release (watchdog, abort by the device, lost AR) | an AR aborted (data hold, CM activity timeout, alarm transport) |
-| `OnRecord(station, op, index, d, err)` | `ReadRecord`, `WriteRecord`, `WriteMultiple` (index 0xE040), `ReadIM0`, `ReadDiagnosis` | every Read, ReadImplicit and Write it served |
+| `OnRecord(station, op, index, d, err)` | `ReadRecord`, `WriteRecord`, `WriteMultiple` (index 0xE040), `ReadIM0`, `ReadDiagnosis` | every Read, ReadImplicit and Write it served, before its answer is sent (err: the refusal) |
 | `OnAlarm(station, type, high)` | every alarm received | every alarm sent |
 | `OnRetry(station, attempt, wait, err)` | the next connection attempt after a failure and its backoff | — |
 
@@ -71,6 +79,7 @@ keeps Prometheus-style counters this way.
 | `rt.Consumer` | `Stats()` | `Received`, `Stale` (cycle counter did not advance), `Malformed`, `WrongSource`, `Expired` (watchdog), `LastCounter` |
 | `rt.Task` | `Stats()` | `Cycles`, `Missed`, `MaxLateness`, `MeanLateness`, `MinInterval`, `MaxInterval`: the scheduling jitter of a provider or watchdog |
 | `rt.Dispatcher` | `Unknown()` | cyclic frames for no consumer |
+| `device.Device` | `Stats()` | the `dcp.Responder` and `rpc.Server` counters above, `UnknownFrames` (cyclic frames for no AR), and per IOCAR (`ARs`, keyed by `ARInfo.ID`) the `rt.Consumer` and `rt.Provider` counters: output frames from another source, stale, malformed, watchdog expiries |
 | `controller.Device` | `Stats()` | `Connects`, `Aborts`, `Alarms`, and the `Provider`, `Consumer` and `Cycle` stats of the current AR |
 | `netstack.Stack` | `Stats()` | `ReceivedIP`, `SentIP`, `BadChecksum`, `Fragments`, `NoSocket`, `Overflow`, `ARPRequests`, `ARPReplys` |
 | `l2/bridge.Bridge` | `Stats(port)` | `Received`, `Sent`, `Local` (delivered to the device), `Forwarded`, `Dropped` (blocked, boundary, full queue), `SendErrs` |
@@ -84,12 +93,42 @@ keeps Prometheus-style counters this way.
   applied, refused or rate-limited (its requester, block and outcome).
 - `controller.DeviceConfig.OnState(from, to, err)` reports every transition
   of a device's lifecycle with the error of a failure;
-  `OnAlarm(AlarmEvent)` every alarm (after the controller acknowledged it).
+  `OnAlarm(AlarmEvent)` every alarm received, before the controller
+  acknowledges it.
 - `device.Handler.StateChanged(ar, from, to)` reports every AR transition on
   the device, `AlarmAck` every acknowledgement, `NameChanged`, `IPChanged`,
   `Signal` and `ResetToFactory` the DCP requests.
 - `controller.Device.AR()` and `device.Device.ARs()` describe the current
   ARs; `controller.Device.ModuleDiff()` the differences the device reported.
+
+## Security-relevant facts
+
+The facts an application needs for audit records and detection, as typed
+values (policy 1.7, OBS-R02). Every one is opt-in and called synchronously
+on the goroutine that observed it, which waits while it runs, so it keeps
+order and needs no queue; it must return at once. One that panics or calls
+`runtime.Goexit` changes nothing. The library keeps no queue of its own:
+an application that forwards facts elsewhere owns that queue and what it
+drops.
+
+| Fact | Where | Key | Stage it names |
+|---|---|---|---|
+| A decision of `device.Config.Authorize` | `device.Config.Events`, `EventDecided` (`Op`, `Err` nil when allowed, `Status` of a refusal) | `ARID` (= `ARInfo.ID`) and `ARUUID`, the record's address; for a Connect, `Source` and the claimed `ARUUID` (the AR does not exist yet) | decided. Whether the operation then took effect is another fact: `Handler.StateChanged` for an AR, `Metrics.OnRecord` for a record |
+| A Connect refused, for any reason (malformed, `MaxARs`, a decision, a state conflict) | `device.Config.Events`, `EventConnectRefused` (`Status`, `Err`) | `Source`, the claimed `ARUUID` | answer built; whether the controller received it is not known |
+| An AR admitted, re-parameterized and closed with its reason | `device.Handler.StateChanged` (`ARInfo.CloseReason`: the abort reason, 0 after a release) | `ARInfo.ID`, which the device never reuses; `ARInfo.UUID` is reused by a rerun | the transition the device made |
+| A DCP Set block applied, refused, denied by `Policy.Authorize`, refused read-only; a source rate-limited; an unsupported request | `dcp.Policy.Audit`, `AuditEvent.Outcome` | the claimed source MAC address | applied means the station returned success; refused and denied mean the answer built |
+| Input that breaks framing or sequence; limits reached | the counters above (`Malformed`, `WrongSource`, `Stale`, `Unknown`, `Busy`, `RateLimited`, `Overflow`) | none: aggregate counters | counted when dropped |
+
+Keys: `ARInfo.ID` numbers the ARs of a device from 1 and is never reused
+while the device runs; it is the key to join a decision, the transitions of
+its AR and its counters. None of these identifiers, nor a station name or
+an address, belongs in a metric label.
+
+Not reported: the answer written to the network and its receipt by the
+peer (the RPC server writes the answer after the device built it); a
+Release is visible only as the transition to Closed with reason 0. On the
+cyclic path nothing is called: anomalies are counted per AR and read with
+`Device.Stats`, which costs the cyclic goroutines nothing more.
 
 ## Captures
 

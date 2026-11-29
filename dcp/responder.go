@@ -6,12 +6,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/ethernet"
+	"github.com/otfabric/go-profinet/internal/guard"
 	"github.com/otfabric/go-profinet/l2"
 )
 
@@ -381,6 +383,8 @@ func (r *Responder) handleSet(ctx context.Context, src ethernet.MAC, f *Frame) {
 		var code BlockError
 		if r.opts.Policy.ReadOnly && changes(b.ID) {
 			outcome, code = AuditReadOnly, BlockErrorSetNotPossible
+		} else if code = r.authorize(ctx, src, b); code != BlockErrorNone {
+			outcome = AuditDenied
 		} else if code = r.apply(b); code != BlockErrorNone {
 			outcome = AuditRefused
 		}
@@ -393,6 +397,32 @@ func (r *Responder) handleSet(ctx context.Context, src ethernet.MAC, f *Frame) {
 		resp.Blocks = append(resp.Blocks, Block{ID: CtrlResponse, Data: AppendControlResponse(nil, ControlResponse{Block: b.ID, Error: code})})
 	}
 	r.reply(ctx, src, resp)
+}
+
+// authorize asks Policy.Authorize, if set, about a Set block; it returns
+// the BlockError of a refusal.
+func (r *Responder) authorize(ctx context.Context, src ethernet.MAC, b Block) BlockError {
+	f := r.opts.Policy.Authorize
+	if f == nil || b.ID == CtrlStart || b.ID == CtrlStop {
+		return BlockErrorNone
+	}
+	req := SetRequest{Source: src, Block: b.ID, Qualifier: b.Info, Data: append([]byte(nil), b.Data...)}
+	var err error
+	if gerr := guard.Call(func() { err = f(ctx, req) }); gerr != nil {
+		r.log.Warnf("dcp: Set decision from %s: %v", src, gerr)
+		return BlockErrorSetNotPossible
+	}
+	if err == nil && ctx.Err() != nil {
+		// Allowed after the responder closed.
+		return BlockErrorSetNotPossible
+	}
+	if err == nil {
+		return BlockErrorNone
+	}
+	if re, ok := errors.AsType[*RefusalError](err); ok && re.Code != BlockErrorNone {
+		return re.Code
+	}
+	return BlockErrorSetNotPossible
 }
 
 // changes reports whether a Set block changes the device: every block but
@@ -431,9 +461,23 @@ func (r *Responder) audit(e AuditEvent) {
 	} else {
 		r.log.Infof("%s", e)
 	}
-	if r.opts.Policy.Audit != nil {
-		r.opts.Policy.Audit(e)
+	if f := r.opts.Policy.Audit; f != nil {
+		if err := guard.Call(func() { f(e) }); err != nil {
+			r.log.Warnf("dcp: Audit: %v", err)
+		}
 	}
+}
+
+// call runs a Set method of the station. One that panics or ends its
+// goroutine (runtime.Goexit) answers BlockErrorSetNotPossible, and the
+// responder goes on.
+func (r *Responder) call(f func() BlockError) BlockError {
+	code := BlockErrorSetNotPossible
+	if err := guard.Call(func() { code = f() }); err != nil {
+		r.log.Warnf("dcp: station: %v", err)
+		return BlockErrorSetNotPossible
+	}
+	return code
 }
 
 func (r *Responder) apply(b Block) BlockError {
@@ -446,7 +490,7 @@ func (r *Responder) apply(b Block) BlockError {
 		if name != "" && ValidateStationName(name) != nil {
 			return BlockErrorSetNotPossible
 		}
-		return r.station.SetName(name, permanent)
+		return r.call(func() BlockError { return r.station.SetName(name, permanent) })
 	case IPParameter:
 		// Exactly three IPv4 addresses (Wireshark's PN-DCP dissector);
 		// DecodeIPSuite reads the first 12 octets of longer blocks, such
@@ -461,16 +505,16 @@ func (r *Responder) apply(b Block) BlockError {
 		if !s.IsZero() && !validSuite(s) {
 			return BlockErrorSetNotPossible
 		}
-		return r.station.SetIP(s, permanent)
+		return r.call(func() BlockError { return r.station.SetIP(s, permanent) })
 	case CtrlSignal:
 		if len(b.Data) < 2 || binary.BigEndian.Uint16(b.Data) != SignalFlashOnce {
 			return BlockErrorSetNotPossible
 		}
-		return r.station.Signal()
+		return r.call(r.station.Signal)
 	case CtrlReset:
-		return r.station.ResetToFactory(b.Info)
+		return r.call(func() BlockError { return r.station.ResetToFactory(b.Info) })
 	case CtrlFactory:
-		return r.station.ResetToFactory(ResetAllData)
+		return r.call(func() BlockError { return r.station.ResetToFactory(ResetAllData) })
 	default:
 		if b.ID.Option() == OptionDHCP {
 			return r.setDHCP(b, permanent)
@@ -496,7 +540,7 @@ func (r *Responder) setDHCP(b Block, permanent bool) BlockError {
 		return BlockErrorSetNotPossible
 	}
 	p.Data = append([]byte(nil), p.Data...)
-	return ds.SetDHCP(p, permanent)
+	return r.call(func() BlockError { return ds.SetDHCP(p, permanent) })
 }
 
 // validSuite checks an IP suite of a Set: a unicast address, a contiguous

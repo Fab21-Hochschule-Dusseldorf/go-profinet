@@ -242,6 +242,8 @@ const (
 	// AuditUnsupported: a request of a service the responder does not
 	// support was answered with ResponseUnsupported.
 	AuditUnsupported
+	// AuditDenied: the Set block was refused by Policy.Authorize.
+	AuditDenied
 )
 ```
 
@@ -1008,6 +1010,21 @@ type Policy struct {
 	// rate-limited. It is called on the responder's goroutine and must
 	// not block. The responder also logs each event at Info level.
 	Audit func(AuditEvent)
+	// Authorize decides each Set block that passed the read-only mode and
+	// the rate limit, before the responder carries it out: name, IP suite,
+	// DHCP options, Signal, ResetToFactory, FactoryReset and unknown
+	// blocks (the transaction brackets Control/Start and Control/Stop,
+	// which change nothing, are not asked). nil allows, any other error
+	// refuses the block; a *RefusalError selects its BlockError, anything
+	// else answers BlockErrorSetNotPossible, "SET not possible by local
+	// reasons". A decision that panics, ends its goroutine
+	// (runtime.Goexit), or allows after the responder closed refuses.
+	// It is supplemental: it can only refuse what the responder would do.
+	// It runs on the responder's goroutine, which answers no other DCP
+	// request while it runs; ctx ends when the responder closes. Each
+	// decision is audited (AuditDenied when it refused). nil allows every
+	// block, as before.
+	Authorize func(ctx context.Context, r SetRequest) error
 }
 ```
 
@@ -1028,6 +1045,22 @@ type RateLimit struct {
 ```
 
 RateLimit is a token bucket: Burst requests at once, refilled at Rate per second.
+
+### type RefusalError
+
+```go
+type RefusalError struct {
+	Code BlockError
+}
+```
+
+RefusalError is an error Policy.Authorize returns to refuse a Set block with a BlockError of its choice.
+
+#### func (RefusalError) Error
+
+```go
+func (e *RefusalError) Error() string
+```
 
 ### type Responder
 
@@ -1217,6 +1250,25 @@ func (e *SetError) Is(target error) bool
 ```
 
 Is makes a SetError match profinet.ErrRejected, and profinet.ErrUnsupported for the codes that report an unsupported option.
+
+### type SetRequest
+
+```go
+type SetRequest struct {
+	// Source is the source MAC address of the request: claimed by the
+	// sender, which writes it into the frame. DCP authenticates nobody.
+	Source ethernet.MAC
+	// Block is the option and suboption, Qualifier the BlockQualifier
+	// (QualifierPermanent, or the mode of a ResetToFactory).
+	Block     BlockID
+	Qualifier uint16
+	// Data is a copy of the block's data: the station name, the IP suite,
+	// the DHCP option, the signal value.
+	Data []byte
+}
+```
+
+SetRequest describes one Set block for Policy.Authorize. It is a description: changing it changes nothing the responder executes.
 
 ### type Station
 

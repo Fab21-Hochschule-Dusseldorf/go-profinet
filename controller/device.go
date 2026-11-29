@@ -19,6 +19,7 @@ import (
 	"github.com/otfabric/go-profinet/alarm"
 	"github.com/otfabric/go-profinet/dcp"
 	"github.com/otfabric/go-profinet/ethernet"
+	"github.com/otfabric/go-profinet/internal/guard"
 	"github.com/otfabric/go-profinet/model"
 	"github.com/otfabric/go-profinet/pnio"
 	"github.com/otfabric/go-profinet/rpc"
@@ -103,8 +104,9 @@ type DeviceConfig struct {
 	// block. It may call the methods of the Device and the Controller
 	// that do not wait for the AR (State, Stats, AR, Input, SetOutput);
 	// it must not call Device.Close or Controller.Close, which wait for
-	// the goroutine the callback runs on. A run-time failure in it is
-	// not recovered.
+	// the goroutine the callback runs on. One that panics or ends its
+	// goroutine (runtime.Goexit) is logged, and the alarm is acknowledged
+	// as if it had returned.
 	OnAlarm func(AlarmEvent)
 	// OnState receives every state change, before WaitState returns for
 	// it. It runs on the lifecycle goroutine of the device, one call at
@@ -113,7 +115,8 @@ type DeviceConfig struct {
 	// the Device and the Controller that do not wait for a state
 	// (State, Stats, AR, Input, SetOutput); it must not call
 	// Device.Close or Controller.Close, which wait for the lifecycle
-	// goroutine. A run-time failure in it is not recovered.
+	// goroutine. One that panics or ends its goroutine (runtime.Goexit)
+	// is logged, and the lifecycle goes on.
 	OnState func(from, to State, err error)
 }
 
@@ -489,8 +492,10 @@ func (d *Device) setState(to State, err error) {
 	// OnState runs before WaitState returns, so that a caller of WaitState
 	// sees every callback of the transitions it waited for.
 	d.c.met.OnStateChange(d.cfg.StationName, from.String(), to.String(), err)
-	if d.cfg.OnState != nil {
-		d.cfg.OnState(from, to, err)
+	if f := d.cfg.OnState; f != nil {
+		if gerr := guard.Call(func() { f(from, to, err) }); gerr != nil {
+			d.c.log.Warnf("controller: %s: OnState: %v", d.cfg.StationName, gerr)
+		}
 	}
 	d.mu.Lock()
 	d.notified = to
@@ -1095,8 +1100,11 @@ func (d *Device) alarmData(a *arState, high bool, b []byte) {
 	}
 	d.alarmsRx.Add(1)
 	d.c.met.OnAlarm(d.cfg.StationName, n.Type.String(), high)
-	if d.cfg.OnAlarm != nil {
-		d.cfg.OnAlarm(AlarmEvent{Device: d.cfg.StationName, Notification: n, Received: time.Now()})
+	if f := d.cfg.OnAlarm; f != nil {
+		ev := AlarmEvent{Device: d.cfg.StationName, Notification: n, Received: time.Now()}
+		if gerr := guard.Call(func() { f(ev) }); gerr != nil {
+			d.c.log.Warnf("controller: %s: OnAlarm: %v", d.cfg.StationName, gerr)
+		}
 	}
 	ack := pnio.AckFor(&n, pnio.Status{})
 	ep := a.alarmLow

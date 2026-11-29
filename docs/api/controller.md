@@ -458,8 +458,9 @@ type DeviceConfig struct {
 	// block. It may call the methods of the Device and the Controller
 	// that do not wait for the AR (State, Stats, AR, Input, SetOutput);
 	// it must not call Device.Close or Controller.Close, which wait for
-	// the goroutine the callback runs on. A run-time failure in it is
-	// not recovered.
+	// the goroutine the callback runs on. One that panics or ends its
+	// goroutine (runtime.Goexit) is logged, and the alarm is acknowledged
+	// as if it had returned.
 	OnAlarm func(AlarmEvent)
 	// OnState receives every state change, before WaitState returns for
 	// it. It runs on the lifecycle goroutine of the device, one call at
@@ -468,7 +469,8 @@ type DeviceConfig struct {
 	// the Device and the Controller that do not wait for a state
 	// (State, Stats, AR, Input, SetOutput); it must not call
 	// Device.Close or Controller.Close, which wait for the lifecycle
-	// goroutine. A run-time failure in it is not recovered.
+	// goroutine. One that panics or ends its goroutine (runtime.Goexit)
+	// is logged, and the lifecycle goes on.
 	OnState func(from, to State, err error)
 }
 ```

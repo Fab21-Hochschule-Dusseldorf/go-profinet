@@ -99,6 +99,68 @@ do not grant it on shared hosts. The virtual network (`vnet`) needs none.
   they authenticate nobody (a source address can be forged) and are not a
   PROFINET security class.
 
+### Decision points of the application
+
+An IO-Device lets the application refuse what a peer asks before the device
+carries it out, beside the protocol's own checks (policy 1.7, SEC-R02). Both
+decision points are **supplemental**: they run after the checks the device
+makes itself (a malformed request, a slot the device does not have, a
+submodule another controller owns, the read-only mode, a rate limit) and can
+only refuse what those allow. Neither authenticates anybody; see the
+identities below.
+
+| | `device.Config.Authorize` | `dcp.Policy.Authorize` (`device.Config.DCPPolicy`) |
+|---|---|---|
+| Classes | Connect (IOCAR and IOSAR), Read and ReadImplicit, Write (each item of a WriteMultiple), Control PrmBegin, PrmEnd and PrmEnd plug | each Set block: name, IP suite, DHCP options, Signal, ResetToFactory, FactoryReset, unknown blocks |
+| Every path | every record the device would serve, I&M, PDev, MRP, diagnosis and model records included: the device asks before it reads or writes its own state, and before `Handler.ReadRecord` and `Handler.WriteRecord` | every block that passed the read-only mode, before the station (or `Config.ApplyIP`, `Config.SetDHCP`, `Handler`) sees it |
+| Not asked | Release (it ends what the Connect granted); a request the device refuses itself | Identify, Get and Hello (answered to whoever asks, as DCP defines); the transaction brackets Control/Start and Control/Stop, which change nothing |
+| Goroutine | the RPC worker of the request; up to 8 run at once (`rpc.ServerOptions.Workers`) | the responder's goroutine: no other DCP request is answered while it runs |
+| Held while it runs | the worker; a Connect holds no reservation, no frame ID and nothing of an AR it would replace | the responder |
+| Context | the RPC call's: 30 s (`rpc.ServerOptions.HandlerTimeout`) and ended by `Device.Close`; a Connect's also by its CM activity timeout (ActivityTimeoutFactor × 100 ms) | the responder's: ended by `Close`, no deadline |
+| A late allow | after the context ended, or after the AR of a Read, Write or Control closed: refused with `device.ErrLateDecision` | after the responder closed: refused |
+| Refusal | a `*pnio.StatusError` selects the status; otherwise a Read or Write is answered "access denied" (PNIORW 0xB6) and a Connect or Control CMRPC "state conflict", the status the device already answers a Connect it cannot take now | a `*dcp.RefusalError` selects the BlockError; otherwise "SET not possible by local reasons" |
+| Panics or `runtime.Goexit` | refuses (`device.ErrDecisionFailed`); the worker goes on | refuses; the responder goes on |
+| Input | `device.Request`, a description: `Data` is a copy | `dcp.SetRequest`, a description: `Data` is a copy |
+| Reported | `device.Config.Events`, `EventDecided` | `dcp.Policy.Audit`, `AuditDenied` |
+
+**What a decision grants.** A Connect grants a lasting relationship, the AR:
+its cyclic data for the submodules it owns, and its alarms. Each Read,
+Write and Control of the AR is asked again. The grant ends with a Release,
+an abort by either side, a rerun, a DCP Set that changes the name or a
+ResetToFactory, `Device.Close`, or `Device.AbortAR`, which is how the
+application ends a grant it gave. The device asks nothing per cyclic frame:
+a callback per frame would cost time on the cyclic goroutines and could miss
+the watchdog. A DCP decision grants one block.
+
+**A Connect that replaces an AR.** A Connect for an AR UUID the device holds,
+or a new IOCAR from the same controller, replaces the old AR (rerun).
+`Request.Replaces` names it; the decision runs before anything of it is
+touched, and a refused rerun leaves it as it was. If the AR to replace
+changed while the decision ran, the Connect is refused.
+
+**Close while a decision runs.** `Device.Close` waits for the RPC workers,
+so it returns only after a blocking decision has returned; the decision's
+context ends at once, and an allow after that refuses. A decision may call
+`Device.AbortAR` and the methods that read the device's state; it must not
+call `Close`.
+
+**Identities.** PROFINET without a security class authenticates nobody.
+`Request.Source` is a network address as the IP stack reports it; the AR
+UUID, session key, initiator MAC address, initiator object and station name
+of a Connect, and the source MAC address of a DCP request, are claimed by
+the peer. A decision on them is a decision on a claim. An application that
+wants a Read or Write only from the controller that made the Connect
+compares `Request.Source` with `Request.AR.ControllerAddr`
+([examples/observability](examples/observability/main.go) does).
+
+**Application callbacks.** Every method of a configured `Handler`,
+`Metrics`, `Config.Events`, `Config.ApplyIP` and `Config.SetDHCP` on the
+device, the Set methods of a `dcp.Station` and `Policy.Audit` on the
+responder, and `OnState`, `OnAlarm` and `Metrics` on the controller run on a
+goroutine of their own while the library's goroutine waits for them: one
+that panics or calls `runtime.Goexit` is logged, the library goroutine goes
+on, and a callback that decides refuses.
+
 ### Changing devices
 
 `dcp.Client.Set`, `SetName`, `SetIP`, `ResetToFactory`, `RecordClient.Write`

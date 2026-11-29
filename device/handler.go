@@ -26,7 +26,8 @@ type RecordRequest struct {
 	// accepts.
 	Length uint32
 	// Modeled reports a record of the model, which the device has
-	// already validated and stored when WriteRecord is called.
+	// already validated when WriteRecord is called; it stores the data
+	// when WriteRecord returns nil.
 	Modeled bool
 }
 
@@ -41,8 +42,16 @@ type RecordRequest struct {
 // Signal, ResetToFactory, NameChanged and IPChanged on the goroutine of
 // the DCP responder. A method may call the methods of the Device that
 // read or set its data (SetInput, Output, ARs, ...). It must not call
-// Device.Close, which waits for these goroutines. A run-time failure in a
-// method is not recovered.
+// Device.Close, which waits for these goroutines.
+//
+// Each method of a configured Handler runs on a goroutine of its own while
+// the device goroutine waits for it, so that a method that panics or ends
+// its goroutine (runtime.Goexit) does not take the device goroutine with
+// it. Such a method is logged and counts as a refusal where the method
+// decides: ReadRecord and WriteRecord answer "read error" or "write
+// error", PrmEnd aborts the AR as an error does, ResetToFactory answers
+// BlockErrorSetNotPossible. Where it reports, the device goes on as if it
+// had returned.
 type Handler interface {
 	// ReadRecord reads a record the device does not serve itself: user
 	// indices (0..0x7FFF) and profile indices (0xB000..0xBFFF) without a
@@ -53,8 +62,8 @@ type Handler interface {
 	// WriteRecord writes a user or profile record (indices 0..0x7FFF and
 	// 0xB000..0xBFFF); the device answers writes of other indices it does
 	// not know with "invalid index". Writes of model.Records are validated
-	// (ReadOnly, Length) and stored by the device and then reported here
-	// with Modeled set; an error rejects the write.
+	// (ReadOnly, Length) by the device and reported here with Modeled set;
+	// nil stores them, an error rejects the write and stores nothing.
 	WriteRecord(ctx context.Context, r RecordRequest, data []byte) error
 
 	// PrmEnd reports the end of parameterization of an AR. When it
@@ -179,6 +188,10 @@ func CanTransition(from, to ARState) bool {
 
 // ARInfo describes an application relationship.
 type ARInfo struct {
+	// ID numbers the ARs of the device: it is never reused while the
+	// device runs (an AR UUID is, by a rerun). It is the key of the AR in
+	// Event and Stats; zero for an AR that does not exist yet.
+	ID             uint64
 	UUID           rpc.UUID
 	Type           pnio.ARType
 	SessionKey     uint16

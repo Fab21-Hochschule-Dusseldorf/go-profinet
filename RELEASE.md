@@ -26,6 +26,139 @@ section ending with a `---` line and no `---` line inside a section.
 
 ---
 
+## v0.26.0
+
+**Date:** 2026-11-29
+**Previous release:** v0.25.0
+
+## Summary
+
+Policy 1.7 of otfabric/engineering: decision points for the application
+(SEC-R02) and typed security-relevant facts (OBS-R02). An IO-Device asks
+`Config.Authorize` before it carries out a Connect, a record Read or Write
+(the I&M, PDev, MRP and diagnosis records it serves itself included) or a
+Control PrmBegin and PrmEnd, and the DCP responder asks
+`Policy.Authorize` before each Set block. Decisions and refused Connects
+are reported as typed events, the device's cyclic counters are readable,
+and every application callback of the device, the DCP responder and the
+controller is now guarded: one that panics or calls `runtime.Goexit` no
+longer ends the library goroutine that called it. All API changes are
+additions (gorelease against v0.25.0: 26 compatible changes, none
+incompatible).
+
+## Changes
+
+### Added
+
+- **`device.Config.Authorize`** (`device.Authorizer`, `device.Request`,
+  `device.Operation` with `OpConnect`, `OpRead`, `OpWrite`, `OpPrmBegin`,
+  `OpPrmEnd`, `device.SubmoduleRef`): a supplemental decision point. It
+  runs after the device's own checks and before any effect, on the RPC
+  worker of the request. A Connect is decided before the device reserves
+  anything and before an AR it would replace (rerun) is touched;
+  `Request.Replaces` names that AR, and a refused rerun leaves it as it
+  was. A `*pnio.StatusError` selects the answer; any other error answers
+  a Read or Write "access denied" and a Connect or Control CMRPC "state
+  conflict". A decision that panics, calls `runtime.Goexit`, or allows
+  after its context ended or its AR closed refuses
+  (`device.ErrDecisionFailed`, `device.ErrLateDecision`). A Connect's
+  decision has the Connect's CM activity timeout as its deadline. Release
+  is not asked. nil allows everything, as before.
+- **`dcp.Policy.Authorize`** (`dcp.SetRequest`, `dcp.RefusalError`,
+  `dcp.AuditDenied`): a decision per Set block (name, IP suite, DHCP
+  options, Signal, ResetToFactory, FactoryReset, unknown blocks) after the
+  read-only mode and before the station; the transaction brackets are
+  not asked. A `*dcp.RefusalError` selects the BlockError, any other error
+  answers "SET not possible by local reasons"; a panic, a
+  `runtime.Goexit` or an allow after `Close` refuses. Each refusal is
+  audited as `AuditDenied`. `device.Config.DCPPolicy` passes it on.
+- **`device.Config.Events`** (`device.Event`, `device.EventKind` with
+  `EventDecided` and `EventConnectRefused`): each decision of `Authorize`
+  and each Connect the device answered with an error status, typed, with
+  the source address, the AR UUID, the AR's ID and the record's address,
+  called synchronously; an observation that panics or ends its goroutine
+  changes nothing.
+- **`device.ARInfo.ID`**: a number per AR that the device never reuses
+  while it runs (an AR UUID is reused by a rerun); the key of `Event` and
+  `Stats`.
+- **`(*device.Device).Stats`** (`device.Stats`, `device.ARStats`): the DCP
+  responder's and RPC server's counters, the cyclic frames for no AR, and
+  per IOCAR its consumer counters (frames from another source, stale,
+  malformed, watchdog expiries) and provider counters.
+- **`(*device.Device).AbortAR`**: abort one AR (reason `AbortUser`), the
+  way the application ends a grant it gave.
+
+### Changed
+
+- Every method of a configured `device.Handler` and `profinet.Metrics`,
+  `device.Config.ApplyIP` and `SetDHCP`, the Set methods of a `dcp.Station`
+  and `dcp.Policy.Audit`, and the controller's `OnState`, `OnAlarm` and
+  `Metrics` run on a goroutine of their own while the library's goroutine
+  waits. One that panics or calls `runtime.Goexit` is logged, and the
+  library goes on: a deciding method refuses (`ReadRecord` "read error",
+  `WriteRecord` "write error", `PrmEnd` aborts the AR as an error does,
+  `ResetToFactory` and the DCP station "SET not possible by local
+  reasons"), a reporting one counts as returned. Before, a panic ended the
+  process, and a `runtime.Goexit` ended the goroutine: a `StateChanged`
+  that did so during a Connect left an AR open that nothing ended, a
+  `WriteRecord` left the controller's RPC activity busy, and a DCP
+  callback stopped the responder.
+- The documentation of `device.RecordRequest.Modeled` and
+  `Handler.WriteRecord` says what the device does: it stores a model
+  record after `WriteRecord` returns nil, not before.
+- The documentation of `profinet.FieldLogger` and `ContextLogger` says
+  what the library uses: `FieldLogger` for the DCP audit event only,
+  `ContextLogger` not yet. OBSERVABILITY.md no longer says that
+  `OnAlarm` runs after the acknowledgement (it runs before), and names the
+  stage of the device's `OnConnect` and `OnRecord` (the answer decided,
+  before it is sent).
+- Policy pin 1.7 (`.otfabric/policy.yaml`, the docs workflow at
+  otfabric-policy v1.7.0, AGENTS.md).
+
+### Breaking
+
+None in the API. Behaviour: an application that relied on a panic in a
+`Handler`, `Metrics`, DCP station or controller callback ending the
+process now gets a log line at Warn and a refusal instead. A consumer
+that wants the process to end on such a failure ends it itself.
+
+### Tests
+
+- Refuse-all sweeps: every record index 0x0000–0xFFFF on the DAP, the
+  interface, a port and an IO submodule, read and written in process, and
+  a Read, ReadImplicit, Write and WriteMultiple on the wire: each
+  "access denied", none reaches the handler, the records, I&M and port
+  state unchanged (`TestAuthorizeRecordSweep`); every DCP option with
+  suboption 1 and every suboption of IP, Device, DHCP and Control: no
+  station call, each audited as denied (`TestAuthorizeRefusesEverySetBlock`).
+- A refused Connect, a status selected by the decision, the events of both
+  (`TestAuthorizeConnectRefused`); a refused rerun keeps the old AR
+  (`TestAuthorizeConnectBeforeRerun`); a refused PrmEnd and PrmBegin
+  (`TestAuthorizeControl`); an allowed write, the copy of its data and the
+  shared key of decision and AR, with an Events callback that panics
+  (`TestAuthorizeRecordAllowed`); a status selected for a refused read
+  (`TestAuthorizeRecordStatus`); a Connect refused because the AR it would
+  replace changed while it was decided
+  (`TestAuthorizeConnectReplacedMeanwhile`); a device `Metrics` that
+  panics (`TestMetricsFailureChangesNothing`).
+- Panics and `runtime.Goexit` in the decisions (`TestAuthorizeFailures`
+  in device and dcp), in every `Handler` method, `ApplyIP` and `SetDHCP`
+  (`TestGuardedHandler`), in a `StateChanged` during a Connect and a
+  `WriteRecord` (`TestHandlerGoexitKeepsDevice`), in the DCP station and
+  Audit (`TestStationAndAuditFailures`), in every `Metrics` method
+  (`internal/guard.TestMetrics`) and in the controller's `OnState` and
+  `OnAlarm` (`TestCallbackFailures`).
+- Late allows: a Read decided after `AbortAR` ended its AR, a Connect
+  decided after its deadline (device `TestAuthorizeLateAllow`), a Set
+  decided after the responder closed (dcp `TestAuthorizeLateAllow`); none
+  starts, and nothing happens while the decision blocks.
+- `TestCyclicPathAllocatesNothingUnset`: with nothing configured, building
+  the input C_SDU and storing the output C_SDU allocate nothing
+  (`testing.AllocsPerRun`, go1.27.4 darwin/arm64). `TestStatsAndKeys`
+  checks the counters under the AR's key.
+
+---
+
 ## v0.25.0
 
 **Date:** 2026-11-24

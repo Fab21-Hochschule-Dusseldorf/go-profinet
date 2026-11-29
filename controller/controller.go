@@ -25,6 +25,7 @@ import (
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/alarm"
 	"github.com/otfabric/go-profinet/dcp"
+	"github.com/otfabric/go-profinet/internal/guard"
 	"github.com/otfabric/go-profinet/l2"
 	"github.com/otfabric/go-profinet/pnio"
 	"github.com/otfabric/go-profinet/rpc"
@@ -139,9 +140,11 @@ func New(cfg Config) (*Controller, error) {
 	if cfg.DCP.Logger == nil {
 		cfg.DCP.Logger = log
 	}
-	met := cfg.Metrics
-	if met == nil {
-		met = profinet.NopMetrics{}
+	// A configured Metrics runs guarded: a method that panics or ends its
+	// goroutine changes nothing the controller does.
+	var met profinet.Metrics = profinet.NopMetrics{}
+	if cfg.Metrics != nil {
+		met = guard.Metrics(cfg.Metrics, log, "controller")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Controller{

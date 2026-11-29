@@ -23,6 +23,14 @@ v1.0.0 the API may change between minor versions; changes are listed in
   `OnRecord`, `OnAlarm`, `OnRetry`; embed `profinet.NopMetrics`) is
   optional on controllers and devices; nil collects nothing
   ([OBSERVABILITY.md](OBSERVABILITY.md#metrics)).
+- Application callbacks (`Handler`, `Metrics`, decisions, events, `OnState`,
+  `OnAlarm`, `dcp.Station`) run on a goroutine of their own while the
+  library waits: one that panics or calls `runtime.Goexit` does not end the
+  library's goroutine, and one that decides refuses.
+- Decision points are a function `func(ctx, request) error` in a field of
+  their own: nil allows, an error refuses before the operation starts
+  (`device.Config.Authorize`, `dcp.Policy.Authorize`;
+  [SECURITY.md](SECURITY.md#decision-points-of-the-application)).
 - `profinet.Backoff` (`Min`, `Max`, `Jitter`; `Delay(attempt, r)`) is the
   exponential backoff with jitter a controller reconnects with.
 
@@ -49,11 +57,14 @@ v1.0.0 the API may change between minor versions; changes are listed in
 
 | Symbol | Purpose |
 |--------|---------|
-| `New(Config) (*Device, error)` | start a device: `Model` and `Mux` required; `StationName`, `IP`, `ListenPacket`, `ApplyIP` (apply a DCP Set IP to the IP stack), `RPCPort`, `Handler`, `IM` (I&M1–4), `DHCP`/`IPFromDHCP`/`SetDHCP` (the DHCP options DCP reports and a handler for their Set), `DCPPolicy` (read-only DCP, rate limits, audit events), `RejectSupervisorAR`, `DisableLLDP`, `LLDPInterval`, `ApplicationReadyTimeout`, `SNMP` (an opt-in read-only SNMP agent), `Store`/`StoreKey` (persistence of the permanent name and IP suite, DHCP options and I&M records across restarts), `SystemRedundancy` (experimental S2 AR sets; `Device.SystemRedundancy` reports them), `Logger`, `Metrics`; `Bridge` makes it a multiport device (one port submodule, MAC, LLDP agent and link state per bridge port; `Mux` on the bridge's CPU port) |
+| `New(Config) (*Device, error)` | start a device: `Model` and `Mux` required; `StationName`, `IP`, `ListenPacket`, `ApplyIP` (apply a DCP Set IP to the IP stack), `RPCPort`, `Handler`, `IM` (I&M1–4), `DHCP`/`IPFromDHCP`/`SetDHCP` (the DHCP options DCP reports and a handler for their Set), `DCPPolicy` (read-only DCP, rate limits, audit events), `RejectSupervisorAR`, `DisableLLDP`, `LLDPInterval`, `ApplicationReadyTimeout`, `SNMP` (an opt-in read-only SNMP agent), `Store`/`StoreKey` (persistence of the permanent name and IP suite, DHCP options and I&M records across restarts), `SystemRedundancy` (experimental S2 AR sets; `Device.SystemRedundancy` reports them), `Authorize` (an `Authorizer` that decides Connect, Read, Write, PrmBegin and PrmEnd before the device carries them out), `Events` (typed security-relevant facts), `Logger`, `Metrics`; `Bridge` makes it a multiport device (one port submodule, MAC, LLDP agent and link state per bridge port; `Mux` on the bridge's CPU port) |
 | `(*Device).SetInput(slot, subslot, data, iops)`, `Output(slot, subslot)` | process data |
 | `(*Device).SendAlarm(ctx, Alarm)` | a process (or other) alarm to every AR that owns the submodule; waits for the AlarmAck |
 | `(*Device).AddDiagnosis`, `RemoveDiagnosis`, `Diagnoses` | diagnosis records with diagnosis alarms (appears/disappears) |
-| `(*Device).ARs() []ARInfo` (UUID, type, state, controller, FrameIDs, input cycle, the output IOCR's SendClockFactor, ReductionRatio, WatchdogFactor and DataHoldFactor, close reason), `StationName()`, `IP()`, `DHCP()`, `ObjectUUID()`, `RPCAddr()`, `StoreError()`, `Close()` | |
+| `Authorizer`, `Request` (`Op`, `Source`, `AR`, `Replaces`, `Submodules`, `Record`, `Implicit`, `Data`), `Operation` (`OpConnect`, `OpRead`, `OpWrite`, `OpPrmBegin`, `OpPrmEnd`), `SubmoduleRef`, `ErrLateDecision`, `ErrDecisionFailed` | the decision point of `Config.Authorize` |
+| `Event`, `EventKind` (`EventDecided`, `EventConnectRefused`) | the facts of `Config.Events` |
+| `(*Device).Stats() Stats` (`DCP`, `RPC`, `UnknownFrames`, `ARs []ARStats`), `AbortAR(uuid)` | the device's counters; abort an AR (ends a grant) |
+| `(*Device).ARs() []ARInfo` (ID, UUID, type, state, controller, FrameIDs, input cycle, the output IOCR's SendClockFactor, ReductionRatio, WatchdogFactor and DataHoldFactor, close reason), `StationName()`, `IP()`, `DHCP()`, `ObjectUUID()`, `RPCAddr()`, `StoreError()`, `Close()` | |
 | `Handler`, `NopHandler` | what the application decides: user records (`ReadRecord`, `WriteRecord`), `PrmEnd`, `StateChanged`, `AlarmAck`, `Signal`, `ResetToFactory`, `NameChanged`, `IPChanged` |
 | `RecordError(code1, code2) error` | a PNIORW error for a Handler to return |
 | `ARState`, `CanTransition`, `RecordRequest`, `IMData`, `Alarm` | |
@@ -123,7 +134,7 @@ signature verification ([LIMITATIONS.md](LIMITATIONS.md#gsdx-containers)).
 | `NewResponder(*l2.Mux, Station, ResponderOptions) (*Responder, error)` | a responder for a `Station` (the device uses one); `StartHello(HelloOptions)`, `StopHello()` |
 | `HelloFrame(*Identity, xid) *Frame` | the DCP Hello request of an identity; `HelloMode`, `HelloOptions` (`Normalize`) |
 | `Identity`, `ParseIdentity`, `IPSuite`, `Block`, `BlockID`, `SetBlock`, `SetError`, `BlockError`, `ValidateStationName` | |
-| `Policy` (`ReadOnly`, `IdentifyLimit`/`SetLimit` as `RateLimit`, `Sources`, `Audit`) in `ResponderOptions.Policy`; `AuditEvent`, `AuditOutcome`; `ResponderStats.RateLimited`/`Refused` | opt-in DCP restrictions and audit events |
+| `Policy` (`ReadOnly`, `IdentifyLimit`/`SetLimit` as `RateLimit`, `Sources`, `Audit`, `Authorize`) in `ResponderOptions.Policy`; `AuditEvent`, `AuditOutcome` (`AuditDenied` for a block `Authorize` refused); `SetRequest`, `RefusalError`; `ResponderStats.RateLimited`/`Refused` | opt-in DCP restrictions, a decision per Set block, and audit events |
 | `DHCPParameter` (`AppendDHCPParameter`, `DecodeDHCPParameter`, `ClientID`), `DHCPClientIDFromMAC`, `DHCPClientIDArbitrary`, `DHCPControlParameter`, the `DHCPOpt*` codes, `Identity.DHCP`/`IPSetByDHCP`/`IPConflict`/`DHCPOption`, `Client.SetDHCP`, `DHCPSetter` | DCP option 3 (DHCP); no DHCP client |
 | `Decode`, `Frame`, `AppendIPSuite`, `DecodeIPSuite`, `AppendControlResponse`, `DecodeControlResponse` | codec |
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"time"
 
 	"github.com/otfabric/go-profinet"
@@ -25,6 +26,9 @@ func (d *Device) serveRPC(ctx context.Context, req *rpc.Request) ([]byte, error)
 		return nil, &rpc.Fault{Reject: true, Status: rpc.StatusUnknownIf}
 	}
 	o := req.Order()
+	if d.cfg.Authorize != nil {
+		ctx = context.WithValue(ctx, sourceKey{}, req.Addr)
+	}
 	argsMax, blocks, err := pnio.DecodeNDRRequest(req.Body, o)
 	op := pnio.OpNum(req.Header.OpNum)
 	if err != nil {
@@ -34,6 +38,7 @@ func (d *Device) serveRPC(ctx context.Context, req *rpc.Request) ([]byte, error)
 	case pnio.OpConnect:
 		creq, err := pnio.DecodeConnectRequest(blocks)
 		if err != nil {
+			d.connectRefused(req.Addr, rpc.UUID{}, err)
 			return d.statusResponse(o, op, err, argsMax), nil
 		}
 		start := time.Now()
@@ -41,11 +46,12 @@ func (d *Device) serveRPC(ctx context.Context, req *rpc.Request) ([]byte, error)
 		d.met.OnConnect(creq.AR.StationName, time.Since(start), err)
 		if err != nil {
 			d.log.Warnf("device: connect from %s rejected: %v", req.Addr, err)
+			d.connectRefused(req.Addr, creq.AR.ARUUID, err)
 			return d.statusResponse(o, op, err, argsMax), nil
 		}
 		return pnio.AppendNDRResponse(nil, o, pnio.Status{}, argsMax, resp.Append(nil)), nil
 	case pnio.OpRelease, pnio.OpControl:
-		out, err := d.control(op, blocks)
+		out, err := d.control(ctx, req.Addr, op, blocks)
 		if err != nil {
 			return d.statusResponse(o, op, err, argsMax), nil
 		}
@@ -61,8 +67,29 @@ func (d *Device) serveRPC(ctx context.Context, req *rpc.Request) ([]byte, error)
 	}
 }
 
+// sourceKey and implicitKey carry the source address of an RPC request
+// and the ReadImplicit mark to Config.Authorize.
+type (
+	sourceKey   struct{}
+	implicitKey struct{}
+)
+
+func sourceOf(ctx context.Context) net.Addr {
+	a, _ := ctx.Value(sourceKey{}).(net.Addr)
+	return a
+}
+
 // statusResponse returns the NDR response of a failed call.
 func (d *Device) statusResponse(o rpc.ByteOrder, op pnio.OpNum, err error, argsMax uint32) []byte {
+	return pnio.AppendNDRResponse(nil, o, serviceStatus(op, err), argsMax, nil)
+}
+
+// serviceStatus is the status of a failed call: that of a
+// *pnio.StatusError, or CMRPC "state conflict". It is zero for no error.
+func serviceStatus(op pnio.OpNum, err error) pnio.Status {
+	if err == nil {
+		return pnio.Status{}
+	}
 	st := pnio.ServiceStatus(serviceCode(op), pnio.Code1CMRPC, pnio.CMRPCStateConflict)
 	if se, ok := errors.AsType[*pnio.StatusError](err); ok {
 		st = se.Status
@@ -70,7 +97,14 @@ func (d *Device) statusResponse(o rpc.ByteOrder, op pnio.OpNum, err error, argsM
 			st.Code = serviceCode(op)
 		}
 	}
-	return pnio.AppendNDRResponse(nil, o, st, argsMax, nil)
+	return st
+}
+
+// connectRefused reports a Connect answered with an error status.
+func (d *Device) connectRefused(from net.Addr, uuid rpc.UUID, err error) {
+	if d.cfg.Events != nil {
+		d.emit(Event{Kind: EventConnectRefused, Op: OpConnect, Source: from, ARUUID: uuid, Status: serviceStatus(pnio.OpConnect, err), Err: err})
+	}
 }
 
 func serviceCode(op pnio.OpNum) uint8 {
@@ -103,7 +137,7 @@ func (d *Device) findAR(uuid rpc.UUID, sessionKey uint16, checkKey bool) (*ar, e
 }
 
 // control handles Release and Control calls.
-func (d *Device) control(op pnio.OpNum, blocks []byte) ([]byte, error) {
+func (d *Device) control(ctx context.Context, from net.Addr, op pnio.OpNum, blocks []byte) ([]byte, error) {
 	blk, _, err := pnio.ReadBlock(blocks)
 	if err != nil {
 		return nil, &pnio.StatusError{Op: "control", Status: pnio.ServiceStatus(serviceCode(op), pnio.Code1CMRPC, pnio.CMRPCArgsLength)}
@@ -120,6 +154,19 @@ func (d *Device) control(op pnio.OpNum, blocks []byte) ([]byte, error) {
 		return &pnio.StatusError{Op: "control", Status: pnio.ServiceStatus(serviceCode(op), pnio.Code1CMDEV, 0)}
 	}
 	resp := c.Response()
+	// PrmBegin and PrmEnd are decided before they change the AR; a Release
+	// ends what the Connect granted and is not asked (SECURITY.md).
+	if dop := controlOp(op, c); dop != 0 {
+		r := Request{Op: dop, Source: from, AR: a.info()}
+		err := d.authorize(ctx, a, r)
+		if err != nil {
+			err = serviceRefusal("control", err)
+		}
+		d.decided(r, a, serviceStatus(op, err), err)
+		if err != nil {
+			return nil, err
+		}
+	}
 	switch {
 	case op == pnio.OpRelease && c.Type == pnio.BlockReleaseReq && c.Command&pnio.CmdRelease != 0:
 		out := resp.Append(nil)
@@ -160,6 +207,22 @@ func (d *Device) control(op pnio.OpNum, blocks []byte) ([]byte, error) {
 	}
 }
 
+// controlOp is the Operation Config.Authorize decides for a Control call;
+// zero for a Release and for calls the device refuses itself.
+func controlOp(op pnio.OpNum, c pnio.ControlBlock) Operation {
+	if op != pnio.OpControl {
+		return 0
+	}
+	switch {
+	case (c.Type == pnio.BlockPrmEndReq || c.Type == pnio.BlockPrmEndPlugReq) && c.Command&pnio.CmdPrmEnd != 0:
+		return OpPrmEnd
+	case c.Type == pnio.BlockPrmBeginReq && c.Command&pnio.CmdPrmBegin != 0:
+		return OpPrmBegin
+	default:
+		return 0
+	}
+}
+
 // read handles Read and ReadImplicit.
 func (d *Device) read(ctx context.Context, implicit bool, blocks []byte) ([]byte, pnio.Status) {
 	blk, _, err := pnio.ReadBlock(blocks)
@@ -179,6 +242,9 @@ func (d *Device) read(ctx context.Context, implicit bool, blocks []byte) ([]byte
 		d.mu.Lock()
 		a = d.ars[q.TargetARUUID]
 		d.mu.Unlock()
+	}
+	if implicit && d.cfg.Authorize != nil {
+		ctx = context.WithValue(ctx, implicitKey{}, true)
 	}
 	// A record a peer can make too large for its block (diagnoses the
 	// application kept adding, say) is answered with an error status.
