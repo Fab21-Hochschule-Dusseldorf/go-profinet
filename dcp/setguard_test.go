@@ -5,8 +5,13 @@ package dcp
 import (
 	"context"
 	"encoding/binary"
+	"slices"
 	"sync/atomic"
 	"testing"
+
+	"github.com/otfabric/go-profinet/ethernet"
+	"github.com/otfabric/go-profinet/l2"
+	"github.com/otfabric/go-profinet/vnet"
 )
 
 // guardStation is a spyStation that implements SetGuard.
@@ -107,5 +112,82 @@ func TestSetGuardReadOnlyFirst(t *testing.T) {
 	ev := audit.events()
 	if len(ev) != 1 || ev[0].Outcome != AuditReadOnly {
 		t.Fatalf("audit %+v", ev)
+	}
+}
+
+// guardFake is the transaction tests' fakeStation with a SetGuard.
+type guardFake struct {
+	*fakeStation
+	reject atomic.Bool
+}
+
+func (g *guardFake) RejectSets() bool { return g.reject.Load() }
+
+func newGuardTxEnv(t *testing.T) (*txEnv, *guardFake) {
+	t.Helper()
+	n := vnet.New(5)
+	t.Cleanup(func() { _ = n.Close() })
+	ep, err := n.NewEndpoint(vnet.EndpointConfig{MAC: devMAC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := l2.NewMux(ep)
+	t.Cleanup(func() { _ = m.Close() })
+	st := &guardFake{fakeStation: testStation()}
+	r, err := NewResponder(m, st, ResponderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	return &txEnv{r: r, st: st.fakeStation,
+		a: newRaw(t, n, ethernet.MAC{2, 0, 0, 0, 0, 0xA1}),
+		b: newRaw(t, n, ethernet.MAC{2, 0, 0, 0, 0, 0xB2})}, st
+}
+
+// TestSetGuardRefusedStartHoldsNothing: a Start Transaction refused while
+// the station rejects Sets opens no transaction. Another requester's
+// Signal is answered at once, and its Set is applied as soon as the
+// station accepts Sets again, not 3 s after the refused Start.
+func TestSetGuardRefusedStartHoldsNothing(t *testing.T) {
+	e, st := newGuardTxEnv(t)
+	st.reject.Store(true)
+	if got := blockErrors(t, e.call(t, e.a, ServiceSet, 1, txStart)); !slices.Equal(got, []BlockError{BlockErrorSetNotPossible}) {
+		t.Fatalf("start %v", got)
+	}
+	sig := Block{ID: CtrlSignal, HasInfo: true, Data: binary.BigEndian.AppendUint16(nil, SignalFlashOnce)}
+	if got := blockErrors(t, e.call(t, e.b, ServiceSet, 2, sig)); !slices.Equal(got, []BlockError{BlockErrorNone}) {
+		t.Fatalf("other requester's signal %v", got)
+	}
+	st.reject.Store(false)
+	if got := blockErrors(t, e.call(t, e.b, ServiceSet, 3, nameBlock("plant-b"))); !slices.Equal(got, []BlockError{BlockErrorNone}) {
+		t.Fatalf("other requester's set after the AR %v", got)
+	}
+	if got := e.st.Identity().NameOfStation; got != "plant-b" {
+		t.Fatalf("name %q", got)
+	}
+}
+
+// TestSetGuardRefusedStopEndsNothing: a transaction opened before the
+// station rejected Sets is not ended by a refused End Transaction: other
+// requesters' Sets are still answered with resource error, and the
+// holder's accepted End Transaction ends it.
+func TestSetGuardRefusedStopEndsNothing(t *testing.T) {
+	e, st := newGuardTxEnv(t)
+	if got := blockErrors(t, e.call(t, e.a, ServiceSet, 1, txStart)); !slices.Equal(got, []BlockError{BlockErrorNone}) {
+		t.Fatalf("start %v", got)
+	}
+	st.reject.Store(true)
+	if got := blockErrors(t, e.call(t, e.a, ServiceSet, 2, txStop)); !slices.Equal(got, []BlockError{BlockErrorSetNotPossible}) {
+		t.Fatalf("stop while rejecting %v", got)
+	}
+	st.reject.Store(false)
+	if got := blockErrors(t, e.call(t, e.b, ServiceSet, 3, nameBlock("plant-b"))); !slices.Equal(got, []BlockError{BlockErrorResource}) {
+		t.Fatalf("other requester inside the transaction %v", got)
+	}
+	if got := blockErrors(t, e.call(t, e.a, ServiceSet, 4, txStop)); !slices.Equal(got, []BlockError{BlockErrorNone}) {
+		t.Fatalf("stop %v", got)
+	}
+	if got := blockErrors(t, e.call(t, e.b, ServiceSet, 5, nameBlock("plant-b"))); !slices.Equal(got, []BlockError{BlockErrorNone}) {
+		t.Fatalf("other requester after the transaction %v", got)
 	}
 }

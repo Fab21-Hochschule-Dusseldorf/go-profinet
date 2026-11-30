@@ -33,7 +33,8 @@ type SNMPConfig struct {
 	// Rate limits the requests per second (snmp.Config.Rate); zero
 	// means snmp.DefaultRate, negative no limit.
 	Rate float64
-	// Adjustable serves the SNMP records of PROFINET Security Class 1 on
+	// Adjustable serves the SNMP records of PROFINET Security Class 1 (one
+	// capability of the class, not the class) on
 	// the interface submodule: CIMSNMPAdjust (pnio.IndexCIMSNMPAdjust),
 	// with which a controller disables the agent or replaces its
 	// communities, and CIMSNMPReal (pnio.IndexCIMSNMPReal), which reports

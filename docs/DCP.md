@@ -97,8 +97,13 @@ reports true: every Set block but Control/Signal (Start and Stop
 included) is answered with BlockError 5 and audited as `AuditRejectedByAR`
 before `Authorize` and the station see it; `ReadOnly` is checked first.
 `device.Device` reports true while an AR whose controller set
-RejectDCPsetRequests (ARProperties bit 27, part of PROFINET Security
-Class 1) is not closed, as p-net does. It is a controller's claim, not an
+RejectDCPsetRequests (ARProperties bit 27, one capability of PROFINET
+Security Class 1, not the class) is not closed, as p-net does. Refusing
+Start and Stop is p-net's reading, an interoperability interpretation
+pending PI's normative text; it concerns DCP Set transaction control
+only, not the controller's lifecycle, the AR or any safety stop. A refused
+bracket has no effect (since v0.28.1): it opens no transaction that would
+hold the device against other tools, and closes none. It is a controller's claim, not an
 authentication either ([SECURITY.md](../SECURITY.md#profinet-security-classes)).
 
 ## Hello

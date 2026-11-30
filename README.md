@@ -290,9 +290,10 @@ and a read-only SNMP agent; system
 redundancy S2 is an experiment that is not interoperable. This is feature
 coverage, not conformance: go-profinet is not certified for any class, and
 no time measured on the virtual network is a real-time claim. No IRT,
-PROFIsafe or PROFINET security classes; of Security Class 1, the
-RejectDCPsetRequests flag and the CIM SNMP records are implemented, GSD
-signing is not ([SECURITY.md](SECURITY.md#profinet-security-classes)). What was built without PI
+PROFIsafe or PROFINET security classes: Security Class 1 is not
+implemented. Two of its capabilities are, the RejectDCPsetRequests flag
+and the CIM SNMP records; GSD signing is not
+([SECURITY.md](SECURITY.md#profinet-security-classes)). What was built without PI
 membership or hardware, how it was verified and what it does not do is in
 [docs/FEATURE-STATUS.md](docs/FEATURE-STATUS.md) (the support, feature and
 interop matrix), [LIMITATIONS.md](LIMITATIONS.md), the release notes

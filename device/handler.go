@@ -215,7 +215,7 @@ type ARInfo struct {
 	// after a release.
 	CloseReason pnio.AbortReason
 	// RejectDCPSet is RejectDCPsetRequests of the Connect's ARProperties
-	// (pnio.ARPropRejectDCPSet, part of PROFINET Security Class 1): from
+	// (pnio.ARPropRejectDCPSet, a PROFINET Security Class 1 capability): from
 	// the Connect until the AR ends, the device refuses every DCP Set
 	// block but Signal (dcp.SetGuard). Like every field the controller
 	// sends, it is a claim: DCP authenticates nobody, and anyone who can

@@ -165,10 +165,13 @@ ring. `Config.SNMP` starts the read-only SNMP agent (v1/v2c: MIB-II
 system, interfaces and snmp groups, the LLDP-MIB of the device's ports).
 With `SNMPConfig.Adjustable`, a controller may change the agent's access
 (disabled, or another community) with the CIMSNMPAdjust record (0x8200) on
-the interface submodule and read it with CIMSNMPReal (0x8201), part of
-PROFINET Security Class 1; the access is stored with `Config.Store` and
-reset by ResetToFactory of the communication parameters. The agent stays
-read-only: read-write access accepts both communities for reads.
+the interface submodule and read it with CIMSNMPReal (0x8201), one
+capability of PROFINET Security Class 1 (not the class); the access is
+stored with `Config.Store` and reset by ResetToFactory of the
+communication parameters. An empty community name in the write keeps the
+current one, an interoperability interpretation taken from p-net, pending
+PI's normative text. The agent stays read-only: read-write access accepts
+both communities, for reads only.
 The tested behaviour and its limits are in
 [FEATURE-STATUS.md](FEATURE-STATUS.md).
 

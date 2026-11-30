@@ -9,8 +9,9 @@ import (
 	"github.com/otfabric/go-profinet"
 )
 
-// The SNMP records of the Communication Interface Management (CIM), part
-// of PROFINET Security Class 1. IEC 61158-6-10 and PI's Security Class 1
+// The SNMP records of the Communication Interface Management (CIM), one
+// capability of PROFINET Security Class 1 (implementing them does not
+// make a device Security Class 1). IEC 61158-6-10 and PI's Security Class 1
 // guideline were not read: the layout is the one Wireshark's PNIO
 // dissector decodes (packet-dcerpc-pn-io.c, dissect_CIMSNMPAdjust_block
 // and dissect_CIMSNMPReal_block, added "according to 2.43 pnio version"

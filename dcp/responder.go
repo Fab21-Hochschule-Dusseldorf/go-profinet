@@ -50,7 +50,8 @@ type DHCPSetter interface {
 // SetGuard is implemented by a [Station] that refuses DCP Set requests
 // as a whole at times. An IO-Device does while an AR exists whose
 // controller set RejectDCPsetRequests in its ARProperties
-// (pnio.ARPropRejectDCPSet, part of PROFINET Security Class 1).
+// (pnio.ARPropRejectDCPSet, one capability of PROFINET Security Class 1,
+// not the class).
 //
 // While RejectSets reports true, the responder refuses every Set block
 // but Control/Signal with BlockErrorSetNotPossible, the transaction
@@ -60,7 +61,11 @@ type DHCPSetter interface {
 // p-net 67301c5fc7, pf_dcp_reject_set_requests and its caller: "Reject
 // all set requests except signal LED when an AR with
 // reject_dcp_set_requests property set is active"); PI's Security Class 1
-// guideline was not read. Identify and Get are answered as before.
+// guideline was not read, so refusing the brackets is an interoperability
+// interpretation pending PI's normative text. It concerns DCP Set
+// transaction control only: a refused bracket has no effect, neither
+// opening a transaction that would hold the device against other
+// requesters nor closing one. Identify and Get are answered as before.
 type SetGuard interface {
 	// RejectSets reports whether Set requests are refused now. It is
 	// called on the responder's goroutine, once per Set request.
@@ -279,22 +284,26 @@ func (r *Responder) refuseSet(ctx context.Context, src ethernet.MAC, f *Frame) {
 	r.reply(ctx, src, resp)
 }
 
-// transaction follows the Start and End Transaction blocks of a Set from
-// src, in their order: a Start opens (or restarts) the transaction of src,
-// an End closes it, and any other Set of the holder extends it.
-func (r *Responder) transaction(src ethernet.MAC, blocks []Block) {
-	now := time.Now()
-	if src == r.txSrc && now.Before(r.txUntil) {
+// extend extends the open transaction of src, if src holds one: any Set
+// of the holder does.
+func (r *Responder) extend(src ethernet.MAC) {
+	if now := time.Now(); src == r.txSrc && now.Before(r.txUntil) {
 		r.txUntil = now.Add(r.txFor)
 	}
-	for _, b := range blocks {
-		switch b.ID {
-		case CtrlStart:
-			r.txSrc, r.txUntil = src, now.Add(r.txFor)
-		case CtrlStop:
-			r.txSrc, r.txUntil = ethernet.MAC{}, time.Time{}
-		default: // other blocks leave the transaction as it is
-		}
+}
+
+// bracket follows a Start or End Transaction block of a Set from src that
+// was answered without error, in the order of the request: a Start opens
+// (or restarts) the transaction of src, an End closes it. A bracket that
+// was refused (while a [SetGuard] rejects Sets) has no effect: it neither
+// holds the device against other requesters nor ends their transaction.
+func (r *Responder) bracket(src ethernet.MAC, id BlockID) {
+	switch id {
+	case CtrlStart:
+		r.txSrc, r.txUntil = src, time.Now().Add(r.txFor)
+	case CtrlStop:
+		r.txSrc, r.txUntil = ethernet.MAC{}, time.Time{}
+	default: // other blocks leave the transaction as it is
 	}
 }
 
@@ -397,7 +406,7 @@ func (r *Responder) handleGet(ctx context.Context, src ethernet.MAC, f *Frame) {
 func (r *Responder) handleSet(ctx context.Context, src ethernet.MAC, f *Frame) {
 	// A tool is configuring the device: it no longer announces itself.
 	r.stopHelloAsync()
-	r.transaction(src, f.Blocks)
+	r.extend(src)
 	resp := &Frame{FrameID: FrameIDGetSet, Service: ServiceSet, Type: TypeResponseSuccess, Xid: f.Xid}
 	g, guarded := r.station.(SetGuard)
 	rejecting := guarded && g.RejectSets()
@@ -415,6 +424,8 @@ func (r *Responder) handleSet(ctx context.Context, src ethernet.MAC, f *Frame) {
 		}
 		if code != BlockErrorNone {
 			r.refused.Add(1)
+		} else {
+			r.bracket(src, b.ID)
 		}
 		if b.ID != CtrlStart && b.ID != CtrlStop {
 			r.audit(AuditEvent{Source: src, Service: ServiceSet, Block: b.ID, Qualifier: b.Info, Outcome: outcome, Error: code})

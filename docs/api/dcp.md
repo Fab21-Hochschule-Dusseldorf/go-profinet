@@ -1325,9 +1325,9 @@ type SetGuard interface {
 }
 ```
 
-SetGuard is implemented by a [Station](#type-station) that refuses DCP Set requests as a whole at times. An IO-Device does while an AR exists whose controller set RejectDCPsetRequests in its ARProperties (pnio.ARPropRejectDCPSet, part of PROFINET Security Class 1).
+SetGuard is implemented by a [Station](#type-station) that refuses DCP Set requests as a whole at times. An IO-Device does while an AR exists whose controller set RejectDCPsetRequests in its ARProperties (pnio.ARPropRejectDCPSet, one capability of PROFINET Security Class 1, not the class).
 
-While RejectSets reports true, the responder refuses every Set block but Control/Signal with BlockErrorSetNotPossible, the transaction brackets Control/Start and Control/Stop included, before Policy.Authorize and the station see it, and audits it as AuditRejectedByAR. That is what p-net does (src/common/pf\_dcp.c of p-net 67301c5fc7, pf\_dcp\_reject\_set\_requests and its caller: "Reject all set requests except signal LED when an AR with reject\_dcp\_set\_requests property set is active"); PI's Security Class 1 guideline was not read. Identify and Get are answered as before.
+While RejectSets reports true, the responder refuses every Set block but Control/Signal with BlockErrorSetNotPossible, the transaction brackets Control/Start and Control/Stop included, before Policy.Authorize and the station see it, and audits it as AuditRejectedByAR. That is what p-net does (src/common/pf\_dcp.c of p-net 67301c5fc7, pf\_dcp\_reject\_set\_requests and its caller: "Reject all set requests except signal LED when an AR with reject\_dcp\_set\_requests property set is active"); PI's Security Class 1 guideline was not read, so refusing the brackets is an interoperability interpretation pending PI's normative text. It concerns DCP Set transaction control only: a refused bracket has no effect, neither opening a transaction that would hold the device against other requesters nor closing one. Identify and Get are answered as before.
 
 ### type SetRefusal
 

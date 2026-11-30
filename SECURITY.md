@@ -41,25 +41,59 @@ Security", V1.05, 2019): class 1 "robustness" (SNMP default communities can
 be changed, DCP can be set to read-only, GSD files are signed), class 2
 integrity and authenticity of the communication with cryptography, class 3
 confidentiality as well. Their normative definitions (PI's Security Class 1
-guideline, the PROFINET security specifications, the GSDX specification)
-are for PI members and were not read. go-profinet **does not implement any
-security class** and claims none. It implements two parts of class 1 from
-public, independent evidence (Wireshark's PNIO dissector and the p-net
-stack), each opt-in or requested by the controller:
+guideline, PI order 7.312; the PROFINET security specifications; the GSDX
+container specification, PI order 2.752) are for PI members and were not
+read.
 
-| Part of class 1 | go-profinet | Not covered |
+**go-profinet does not implement Security Class 1, nor any other security
+class, and claims none.** Since v0.28.0 it implements two Security Class 1
+*capabilities*, from public, independent evidence (Wireshark's PNIO
+dissector and the p-net stack), each opt-in or requested by the
+controller. The third part of class 1, signed GSD files, is not
+implemented, so no device built with go-profinet is a Security Class 1
+device because of them:
+
+| Security Class 1 capability | go-profinet | Not covered |
 |---|---|---|
-| DCP read-only while an AR runs: RejectDCPsetRequests, bit 27 of ARProperties (`pnio.ARPropRejectDCPSet`) | the device refuses every DCP Set block but Signal while an AR whose Connect set the bit exists (`dcp.SetGuard`, `device.ARInfo.RejectDCPSet`, audited as `dcp.AuditRejectedByAR`); the controller sets the bit with `controller.DeviceConfig.RejectDCPSet` | whatever PI's guideline adds beyond p-net's behaviour; the bit is a claim of whoever sends the Connect |
+| DCP Set refused while an AR runs: RejectDCPsetRequests, bit 27 of ARProperties (`pnio.ARPropRejectDCPSet`) | the device refuses every DCP Set block but Signal while an AR whose Connect set the bit exists (`dcp.SetGuard`, `device.ARInfo.RejectDCPSet`, audited as `dcp.AuditRejectedByAR`); the controller sets the bit with `controller.DeviceConfig.RejectDCPSet` | whatever PI's guideline adds beyond p-net's behaviour; the bit is a claim of whoever sends the Connect |
 | SNMP access set by the controller: the records CIMSNMPAdjust (0x8200) and CIMSNMPReal (0x8201) | `device.SNMPConfig.Adjustable`: a controller disables the agent or replaces its communities, kept in `Config.Store`, reset by ResetToFactory; `pnio.CIMSNMPAdjust`, `pnio.CIMSNMPReal` | SNMP writes (the agent stays read-only), SNMPv3; a community still travels in clear text |
-| Signed GSD files (GSDX) | — | the GSDX rules and PI's signing service are members-only: `gsdml/gsdx` reads signature metadata and verifies nothing |
-| SNMP disabled by default, or any other default class 1 asks for | — | the defaults are the application's (`device.Config.SNMP` is nil unless set) |
+| Signed GSD files (GSDX) | not implemented | the GSDX container specification and PI's signing service are members-only: `gsdml/gsdx` reads the public OPC layer and signature metadata and verifies nothing |
+| SNMP disabled by default, or any other default class 1 asks for | not implemented | the defaults are the application's (`device.Config.SNMP` is nil unless set) |
 
-Neither part authenticates anybody: a Connect that sets RejectDCPsetRequests
-and a write of CIMSNMPAdjust come from whoever can reach the device. They
-reduce what an accident or a careless tool can change while a controller
-runs; they are not protection against an attacker on the network. Classes 2
-and 3 need specifications go-profinet does not have (see
-[docs/PI-MEMBERSHIP.md](docs/PI-MEMBERSHIP.md)).
+**Interoperability interpretations, pending PI's normative text.** Two
+behaviours of these capabilities follow p-net 67301c5fc7, the only
+implementation found, and not PI's guideline; they are provisional and
+may change when the normative text is available:
+
+- **An empty community name in a CIMSNMPAdjust write keeps the name in
+  force** (p-net `src/device/pf_cim.c`: "Zero length is allowed (means
+  keep existing name)"). This applies to the two community names of
+  CIMSNMPAdjust only. It is not a rule of go-profinet for other names: a
+  DCP Set of an empty NameOfStation still sets an empty name, and
+  ResetToFactory still returns the SNMP access to `SNMPConfig.Community`.
+- **The DCP transaction brackets, Control/Start and Control/Stop, are
+  refused while RejectDCPsetRequests is in force** (p-net
+  `src/common/pf_dcp.c`: every Set block but Signal). This is about DCP
+  Set transaction control only: Start and Stop open and close a DCP Set
+  transaction of one tool, and refusing them changes nothing else. They
+  have nothing to do with the controller's lifecycle, the AR, the
+  application's run state or any safety stop, none of which DCP controls.
+  A refused bracket has no effect: it neither holds the device against
+  other tools nor ends another tool's transaction (since v0.28.1; v0.28.0
+  still opened a transaction on a refused Start, for 3 s).
+
+**Confirmed behaviour.** The SNMP agent is read-only and stays so
+(`snmp.Agent` refuses every SetRequest). With the access a controller
+sets to read-write (`pnio.SNMPReadWrite`), the agent accepts both the
+read-only and the read-write community, and both for reads only; an
+access with a read-write community never makes the agent writable.
+
+Neither capability authenticates anybody: a Connect that sets
+RejectDCPsetRequests and a write of CIMSNMPAdjust come from whoever can
+reach the device. They reduce what an accident or a careless tool can
+change while a controller runs; they are not protection against an
+attacker on the network. Classes 2 and 3 need specifications go-profinet
+does not have (see [docs/PI-MEMBERSHIP.md](docs/PI-MEMBERSHIP.md)).
 
 ### Privileges
 
