@@ -87,6 +87,28 @@ A device access AR (IOSAR) gives read and write access without IO data;
 devices that do not support it (p-net) reject it. All calls of one AR use
 the RPC activity of its Connect.
 
+## Restricting what the controller sends
+
+```go
+ctrl, err := controller.New(controller.Config{Mux: mux, Allowed: &controller.Allowlist{
+	Operations:  []controller.Operation{controller.OpConnect, controller.OpPrmEnd, controller.OpRead, controller.OpReadImplicit},
+	ReadIndexes: []controller.IndexRange{{First: 0x0000, Last: 0x7FFF}, {First: 0xAFF0, Last: 0xAFFF}},
+	Refused:     func(r controller.Refusal) { audit(r) },
+}})
+rc, err := controller.NewRecordClientWith(ctrl.RPC(), addr, object, controller.RecordClientOptions{Allowed: &readOnly})
+```
+
+`Config.Allowed` (since v0.27.0) is a local allow-list of what the
+controller sends: by operation class, record index range and, with
+`OpDCPSet` and `DCPBlocks`, DCP Set block. A request outside it returns a
+`*controller.NotAllowedError` (`profinet.ErrNotAllowed`) before anything is
+sent, is reported to `Refused` and logged, and is no `Metrics.OnRecord`.
+`AddDevice` refuses a device whose startup it does not allow, and
+`Reparameterize` checks every step before PrmBegin. A Release is never
+refused. A `RecordClient` of the application's takes one with
+`NewRecordClientWith`. What it covers and what it does not: SECURITY.md,
+"What a controller may send".
+
 ## Shared devices
 
 Several controllers can share a device, each owning the submodules it

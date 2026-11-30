@@ -12,6 +12,7 @@ import (
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/dcp"
 	"github.com/otfabric/go-profinet/internal/guard"
+	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/pnio"
 	"github.com/otfabric/go-profinet/rpc"
 	"github.com/otfabric/go-profinet/rt"
@@ -245,7 +246,7 @@ func (d *Device) authorize(ctx context.Context, a *ar, r Request) error {
 	}
 	var err error
 	if gerr := guard.Call(func() { err = f(ctx, r) }); gerr != nil {
-		d.log.Warnf("device: %s decision from %s: %v", r.Op, r.Source, gerr)
+		logx.Log(ctx, d.log, logx.Warn, "device: decision failed", "op", r.Op, "source", r.Source, "error", gerr)
 		err = fmt.Errorf("%w: %w", ErrDecisionFailed, gerr)
 	} else if err == nil && (ctx.Err() != nil || a != nil && a.currentState() == ARStateClosed) {
 		err = ErrLateDecision

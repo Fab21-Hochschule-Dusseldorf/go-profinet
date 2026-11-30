@@ -39,6 +39,10 @@ srv.Register(pnio.DeviceInterface, 1, rpc.HandlerFunc(func(ctx context.Context, 
 - `Workers` (8) handlers run at the same time; `MaxActivities` (64) bound
   the state the server keeps.
 - A handler returns a body or a `*rpc.Fault` (FAULT or REJECT with a status).
+- Each handler call runs on a goroutine of its own while the worker waits
+  (since v0.27.0): one that panics or calls `runtime.Goexit` is answered
+  with a FAULT (`StatusFaultUnspec`), logged and counted
+  (`ServerStats.HandlerFailures`); the activity is free for its next call.
 
 ## PNIO on top
 

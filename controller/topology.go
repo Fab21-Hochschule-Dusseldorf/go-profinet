@@ -155,7 +155,7 @@ func (c *Controller) CheckTopology(ctx context.Context, expected []Link) (Topolo
 			rep.Unreachable[st] = "not found with DCP or without an IP address"
 			continue
 		}
-		rc := NewRecordClient(c.rpcCli, &net.UDPAddr{IP: id.IP.Addr.AsSlice(), Port: rpc.Port}, pnio.ObjectUUID(1, id.DeviceID, id.VendorID))
+		rc := c.recordClient(&net.UDPAddr{IP: id.IP.Addr.AsSlice(), Port: rpc.Port}, pnio.ObjectUUID(1, id.DeviceID, id.VendorID), st)
 		b, err := rc.Read(ctx, rpc.NilUUID, Record{Slot: 0, Subslot: model.SubslotDAP, Index: pnio.IndexPDRealData}, 0)
 		if err != nil {
 			rep.Unreachable[st] = err.Error()

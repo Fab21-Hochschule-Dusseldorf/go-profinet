@@ -63,7 +63,15 @@ type Config struct {
 	Logger profinet.Logger
 	// Metrics receives the state changes, connects, aborts, record
 	// accesses, alarms and retries of every device. nil collects nothing.
+	// A request an allow-list refused is not a record access: it is
+	// reported to Allowed.Refused only.
 	Metrics profinet.Metrics
+	// Allowed restricts what the controller sends: the Connect, record
+	// reads and writes and Controls of its devices, CheckTopology and
+	// OpenSupervisor, and, through OpDCPSet and DCPBlocks, the DCP Sets
+	// of Controller.DCP (see [Allowlist]). nil restricts nothing. New
+	// keeps a copy. Set it or DCP.Allowed, not both.
+	Allowed *Allowlist
 }
 
 // Controller is a PROFINET IO-Controller. It is safe for concurrent use.
@@ -71,6 +79,7 @@ type Controller struct {
 	cfg    Config
 	log    profinet.Logger
 	met    profinet.Metrics
+	allow  *allow
 	object rpc.UUID
 	// rpcPort is cfg.RPCPort, validated by New.
 	rpcPort uint16
@@ -140,6 +149,16 @@ func New(cfg Config) (*Controller, error) {
 	if cfg.DCP.Logger == nil {
 		cfg.DCP.Logger = log
 	}
+	allowed, err := newAllow(cfg.Allowed, log)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Allowed != nil {
+		if cfg.DCP.Allowed != nil {
+			return nil, fmt.Errorf("controller: %w: both Allowed and DCP.Allowed are set", profinet.ErrInvalidConfig)
+		}
+		cfg.DCP.Allowed = cfg.Allowed.dcpAllowlist()
+	}
 	// A configured Metrics runs guarded: a method that panics or ends its
 	// goroutine changes nothing the controller does.
 	var met profinet.Metrics = profinet.NopMetrics{}
@@ -152,6 +171,7 @@ func New(cfg Config) (*Controller, error) {
 		rpcPort: rpcPort,
 		log:     log,
 		met:     met,
+		allow:   allowed,
 		object:  pnio.ObjectUUID(cfg.Instance, cfg.DeviceID, cfg.VendorID),
 		mux:     cfg.Mux,
 		devices: map[string]*Device{},

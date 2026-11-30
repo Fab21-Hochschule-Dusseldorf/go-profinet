@@ -31,6 +31,12 @@ v1.0.0 the API may change between minor versions; changes are listed in
   their own: nil allows, an error refuses before the operation starts
   (`device.Config.Authorize`, `dcp.Policy.Authorize`;
   [SECURITY.md](SECURITY.md#decision-points-of-the-application)).
+- What a controller sends is restricted by an allow-list of the
+  application's, in a field of its own: nil allows everything, a refusal
+  is a `*NotAllowedError` (`profinet.ErrNotAllowed`) before anything is
+  sent (`controller.Config.Allowed`, `RecordClientOptions.Allowed`,
+  `dcp.ClientOptions.Allowed`;
+  [SECURITY.md](SECURITY.md#what-a-controller-may-send)).
 - `profinet.Backoff` (`Min`, `Max`, `Jitter`; `Delay(attempt, r)`) is the
   exponential backoff with jitter a controller reconnects with.
 
@@ -38,7 +44,7 @@ v1.0.0 the API may change between minor versions; changes are listed in
 
 | Symbol | Purpose |
 |--------|---------|
-| `New(Config) (*Controller, error)` | start a controller on a `*l2.Mux`; `Config.ListenPacket` opens its UDP sockets (nil: the OS), `RPCPort` its RPC server port (34964), `StationName`, `VendorID`/`DeviceID`/`Instance` (its object UUID), `DCP` options, `Logger`, `Metrics` |
+| `New(Config) (*Controller, error)` | start a controller on a `*l2.Mux`; `Config.ListenPacket` opens its UDP sockets (nil: the OS), `RPCPort` its RPC server port (34964), `StationName`, `VendorID`/`DeviceID`/`Instance` (its object UUID), `DCP` options, `Logger`, `Metrics`, `Allowed` (an `Allowlist` of what it sends) |
 | `(*Controller).AddDevice(DeviceConfig) (*Device, error)` | add a device and start its lifecycle |
 | `(*Controller).Device(name)`, `Devices()`, `DCP()`, `RPC()`, `ObjectUUID()`, `Close()` | access and shutdown |
 | `DeviceConfig` | `StationName`, `Model` (required), `IP`/`AssignIP`/`PermanentIP`, `SendClockFactor`, `ReductionRatio`, `WatchdogFactor`, `DataHoldFactor`, `Advanced` (RT_CLASS_2 advanced startup), `RTClass` (only the startup mode's class; RT_CLASS_UDP and the others are refused with `ErrUnsupported`), `ActivityTimeout`, `RTATimeoutFactor`, `RTARetries`, `Parameters`, `PeerChecks` (the expected neighbor of each port, written before PrmEnd), `SystemRedundancy` (experimental IOCARSR of an S2 AR set; `Device.SetPrimary`, `RedundancyAck`), `RPCTimeout`, `ReconnectMin`/`ReconnectMax`/`ReconnectJitter` (the backoff between connection attempts), `OnAlarm`, `OnState` |
@@ -49,6 +55,8 @@ v1.0.0 the API may change between minor versions; changes are listed in
 | `(*Device).AR() (ARInfo, bool)` | what Connect negotiated: AR UUID, session key, RT class, alarm references, both IOCRs with FrameID, length, cycle and C_SDU layout |
 | `(*Device).ModuleDiff()`, `ARUUID()`, `MAC()`, `IP()`, `Stats()`, `Close()` | |
 | `NewRecordClient(*rpc.Client, addr, object) *RecordClient` | the acyclic services of one device without a controller: `Read` (with a nil AR UUID: ReadImplicit), `Write`, `WriteMultiple`, `Control`, `Connect`, `ReadIM0`, `ReadDiagnosis` |
+| `NewRecordClientWith(*rpc.Client, addr, object, RecordClientOptions) (*RecordClient, error)` | the same with options: `Allowed` (an `Allowlist`), `Logger` |
+| `Allowlist` (`Operations`, `ReadIndexes`/`WriteIndexes` as `IndexRange`, `DCPBlocks`, `Refused`), `Operation` (`OpConnect`, `OpRead`, `OpReadImplicit`, `OpWrite`, `OpPrmBegin`, `OpPrmEnd`, `OpOtherControl`, `OpDCPSet`), `Refusal`, `NotAllowedError` | the allow-list of what a controller or record client sends |
 | `(*RecordClient).OpenSupervisor(ctx, SupervisorConfig) (*SupervisorAR, error)` | a device access AR (IOSAR) for an engineering tool: `Read`, `Write`, `WriteMultiple`, `Release` |
 | `(*Controller).CheckTopology(ctx, []Link) (TopologyReport, error)` | compare an expected topology (`Link` between `PortRef`s) with the PDRealData of the devices: a verdict per link (`LinkOK`, `LinkMissing`, `LinkWrongPeer`, `LinkUnknownPort`, `LinkUnverified`), unexpected links, unreachable stations |
 | `AlarmEvent`, `Record`, `WriteItem`, `Parameter`, `PeerCheck`, `DeviceStats` | |
@@ -134,6 +142,7 @@ signature verification ([LIMITATIONS.md](LIMITATIONS.md#gsdx-containers)).
 | `NewResponder(*l2.Mux, Station, ResponderOptions) (*Responder, error)` | a responder for a `Station` (the device uses one); `StartHello(HelloOptions)`, `StopHello()` |
 | `HelloFrame(*Identity, xid) *Frame` | the DCP Hello request of an identity; `HelloMode`, `HelloOptions` (`Normalize`) |
 | `Identity`, `ParseIdentity`, `IPSuite`, `Block`, `BlockID`, `SetBlock`, `SetError`, `BlockError`, `ValidateStationName` | |
+| `SetAllowlist` (`Blocks`, `Refused`) in `ClientOptions.Allowed`, `SetRefusal`, `NotAllowedError`, `(*Client).Allows(BlockID)` | the allow-list of the Set blocks a requester sends |
 | `Policy` (`ReadOnly`, `IdentifyLimit`/`SetLimit` as `RateLimit`, `Sources`, `Audit`, `Authorize`) in `ResponderOptions.Policy`; `AuditEvent`, `AuditOutcome` (`AuditDenied` for a block `Authorize` refused); `SetRequest`, `RefusalError`; `ResponderStats.RateLimited`/`Refused` | opt-in DCP restrictions, a decision per Set block, and audit events |
 | `DHCPParameter` (`AppendDHCPParameter`, `DecodeDHCPParameter`, `ClientID`), `DHCPClientIDFromMAC`, `DHCPClientIDArbitrary`, `DHCPControlParameter`, the `DHCPOpt*` codes, `Identity.DHCP`/`IPSetByDHCP`/`IPConflict`/`DHCPOption`, `Client.SetDHCP`, `DHCPSetter` | DCP option 3 (DHCP); no DHCP client |
 | `Decode`, `Frame`, `AppendIPSuite`, `DecodeIPSuite`, `AppendControlResponse`, `DecodeControlResponse` | codec |
@@ -153,7 +162,8 @@ Management Address TLV (v0.8.0).
 `NewClient(net.PacketConn, owned, ClientOptions)` with `Do(ctx, addr, Call)`
 and `NewActivity`/`DoActivity` for calls that must share an activity;
 `NewServer(net.PacketConn, owned, ServerOptions)` with `Register(iface,
-major, Handler)`. `UUID`, `ParseUUID`, `NewRandomUUID`, `Header`, `Fault`,
+major, Handler)`; a handler that panics or calls `runtime.Goexit` is
+answered with a FAULT and counted (`ServerStats.HandlerFailures`). `UUID`, `ParseUUID`, `NewRandomUUID`, `Header`, `Fault`,
 `Errorf`, `Port` (34964).
 
 ## pnio — PNIO blocks

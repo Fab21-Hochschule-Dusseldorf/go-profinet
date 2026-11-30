@@ -20,6 +20,7 @@ report the exact status.
 | `profinet.ErrNotFound` | no device answered for a station name or MAC address, or a slot, subslot, index or AR does not exist |
 | `profinet.ErrResourceExhausted` | a bounded resource is used up: ARs, queues, reassembly buffers, concurrent requests |
 | `profinet.ErrLinkDown` | the Ethernet link of a port is down |
+| `profinet.ErrNotAllowed` | the application's own allow-list refused a request before anything was sent (`controller.Allowlist`, `dcp.SetAllowlist`); the peer saw nothing |
 
 Errors returned by a context (`context.Canceled`, `context.DeadlineExceeded`)
 are wrapped as they are; a call bounded by its own default timeout returns an
@@ -48,6 +49,8 @@ What the library retries by itself, and what it leaves to the application:
 | `*gsdml.ValidationError` | the `Issues` of a document (path, message, rule, and for the schema rule the line) | `ErrMalformed` |
 | `*typed.SchemaError` | the schema `Version` and the `Issues` (line, path, message; at most 1000, `Truncated` beyond) of a document that is not valid against the GSDML schema of that version (`gsdml/typed`) | `ErrMalformed` |
 | `dcp.ErrInvalidName` | a station name that is not a valid NameOfStation | `ErrInvalidConfig` |
+| `*controller.NotAllowedError` | the `Op` (and for a record the `Record`) a `controller.Allowlist` refused | `ErrNotAllowed`; wrapped with `ErrInvalidConfig` by `AddDevice` for a device whose startup it refuses |
+| `*dcp.NotAllowedError` | the first `Block` of a Set a `dcp.SetAllowlist` refused | `ErrNotAllowed` |
 
 ## Refusals of a decision point
 

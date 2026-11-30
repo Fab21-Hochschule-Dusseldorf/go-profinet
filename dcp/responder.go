@@ -14,6 +14,7 @@ import (
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/ethernet"
 	"github.com/otfabric/go-profinet/internal/guard"
+	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/l2"
 )
 
@@ -409,7 +410,7 @@ func (r *Responder) authorize(ctx context.Context, src ethernet.MAC, b Block) Bl
 	req := SetRequest{Source: src, Block: b.ID, Qualifier: b.Info, Data: append([]byte(nil), b.Data...)}
 	var err error
 	if gerr := guard.Call(func() { err = f(ctx, req) }); gerr != nil {
-		r.log.Warnf("dcp: Set decision from %s: %v", src, gerr)
+		logx.Log(ctx, r.log, logx.Warn, "dcp: Set decision failed", "source", src, "block", b.ID, "error", gerr)
 		return BlockErrorSetNotPossible
 	}
 	if err == nil && ctx.Err() != nil {

@@ -50,12 +50,13 @@ func (s stdLogger) Errorf(f string, a ...any) { s.l.Printf("ERROR "+f, a...) }
 
 // FieldLogger extends [Logger] with structured key-value logging.
 // [NewSlogLogger] returns such a logger. The library finds it by a type
-// assertion on the configured Logger and uses it in one place today: the
-// DCP responder logs each audit event (dcp.Policy.Audit) as the constant
-// message "dcp audit" with the fields "source", "service", "outcome",
-// "block", "qualifier" and "error". Every other entry is logged through
-// the printf methods. A wrapper around a FieldLogger must implement
-// FieldLogger itself to keep the fields.
+// assertion on the configured Logger and logs through it, as a constant
+// message with fields: the DCP responder's audit event (dcp.Policy.Audit,
+// message "dcp audit", fields "source", "service", "outcome", "block",
+// "qualifier" and "error"), and the entries that belong to a request (see
+// [ContextLogger]) when the Logger is not a ContextLogger. Every other
+// entry is logged through the printf methods. A wrapper around a
+// FieldLogger must implement FieldLogger itself to keep the fields.
 //
 // keysAndValues alternate string keys and values, as in log/slog.
 type FieldLogger interface {
@@ -72,8 +73,17 @@ type FieldLogger interface {
 
 // ContextLogger extends [Logger] with context-aware structured logging, so
 // that a handler can pick trace and span identifiers out of the context.
-// NewSlogLogger's result implements it. The library does not use it yet:
-// it logs through the printf methods (and FieldLogger, above).
+// NewSlogLogger's result implements it. When the configured Logger
+// implements it, the entries that belong to a request are logged through
+// it, as a constant message with fields, with the context the request was
+// called with: an application's call (a refusal of an allow-list, a DCP
+// Identify, a re-parameterization) with the caller's context, a peer's
+// request (an RPC call a device or rpc.Server serves, a decision on a
+// Connect, a record or a DCP Set) with the context its handler or
+// decision gets. OBSERVABILITY.md lists them. Without it such an entry
+// goes to FieldLogger, else to the printf method of its level as
+// "message key=value ...". Entries that belong to no request (the
+// lifecycles, the background goroutines) use the printf methods.
 type ContextLogger interface {
 	Logger
 

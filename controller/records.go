@@ -22,12 +22,21 @@ var order rpc.ByteOrder = binary.LittleEndian
 
 // RecordClient performs the acyclic PNIO services of one device: Read,
 // Write, ReadImplicit, Control and Release. It is safe for concurrent use.
+//
+// With an allow-list (NewRecordClientWith, or the controller's
+// Config.Allowed) every call is checked against it before anything is
+// sent; a refused one returns a *NotAllowedError.
 type RecordClient struct {
 	rpc    *rpc.Client
 	act    *rpc.Activity
 	addr   net.Addr
 	object rpc.UUID
 	seq    atomic.Uint32
+	// allow restricts what the client sends; nil allows everything.
+	allow *allow
+	// station names the controller's device in a Refusal; empty for a
+	// client of the application's.
+	station string
 }
 
 // next16 advances a 16-bit sequence counter (a PNIO sequence number or
@@ -94,9 +103,12 @@ func (r *RecordClient) Read(ctx context.Context, ar rpc.UUID, rec Record, maxLen
 	if maxLen == 0 {
 		maxLen = 4096
 	}
-	op := pnio.OpRead
+	op, class := pnio.OpRead, OpRead
 	if ar.IsNil() {
-		op = pnio.OpReadImplicit
+		op, class = pnio.OpReadImplicit, OpReadImplicit
+	}
+	if err := r.permitted(ctx, class, ar, rec); err != nil {
+		return nil, err
 	}
 	q := pnio.ReadReq{Seq: next16(&r.seq), ARUUID: ar, API: rec.API, Slot: rec.Slot, Subslot: rec.Subslot, Index: rec.Index, Length: maxLen}
 	st, blocks, err := r.call(ctx, op, q.Append(nil))
@@ -129,6 +141,9 @@ func (r *RecordClient) Write(ctx context.Context, ar rpc.UUID, rec Record, data 
 	if err != nil {
 		return fmt.Errorf("controller: write %s: %w", rec, err)
 	}
+	if err := r.permitted(ctx, OpWrite, ar, rec); err != nil {
+		return err
+	}
 	q := pnio.WriteReq{Seq: next16(&r.seq), ARUUID: ar, API: rec.API, Slot: rec.Slot, Subslot: rec.Subslot, Index: rec.Index, Length: n}
 	st, blocks, err := r.call(ctx, pnio.OpWrite, append(q.Append(nil), data...))
 	if err != nil {
@@ -153,8 +168,18 @@ type WriteItem struct {
 
 // WriteMultiple writes several records in one call (index 0xE040). It
 // returns the status of each item; err reports a transport failure or a
-// failed call without per-item results.
+// failed call without per-item results. With an allow-list, each item is
+// checked as one OpWrite, and one item it refuses refuses the call.
 func (r *RecordClient) WriteMultiple(ctx context.Context, ar rpc.UUID, items []WriteItem) ([]pnio.Status, error) {
+	carrier := Record{API: 0xFFFFFFFF, Slot: 0xFFFF, Subslot: 0xFFFF, Index: pnio.IndexWriteMultiple}
+	if len(items) == 0 && r.allow != nil && !r.allow.ops[OpWrite] {
+		return nil, r.permitted(ctx, OpWrite, ar, carrier)
+	}
+	for _, it := range items {
+		if err := r.permitted(ctx, OpWrite, ar, it.Record); err != nil {
+			return nil, err
+		}
+	}
 	mi := make([]pnio.WriteMultipleItem, len(items))
 	for i, it := range items {
 		// Each item's RecordDataLength fits 32 bits, so the encoder
@@ -172,7 +197,7 @@ func (r *RecordClient) WriteMultiple(ctx context.Context, ar rpc.UUID, items []W
 	if err != nil {
 		return nil, fmt.Errorf("controller: write multiple: %w", err)
 	}
-	q := pnio.WriteReq{Seq: next16(&r.seq), ARUUID: ar, API: 0xFFFFFFFF, Slot: 0xFFFF, Subslot: 0xFFFF, Index: pnio.IndexWriteMultiple, Length: n}
+	q := pnio.WriteReq{Seq: next16(&r.seq), ARUUID: ar, API: carrier.API, Slot: carrier.Slot, Subslot: carrier.Subslot, Index: carrier.Index, Length: n}
 	st, blocks, err := r.call(ctx, pnio.OpWrite, append(q.Append(nil), data...))
 	if err != nil {
 		return nil, fmt.Errorf("controller: write multiple: %w", err)
@@ -204,8 +229,13 @@ func (r *RecordClient) WriteMultiple(ctx context.Context, ar rpc.UUID, items []W
 }
 
 // Control sends a control block (PrmEnd, PrmBegin) and checks the Done
-// acknowledgement.
+// acknowledgement. An allow-list never restricts a Release.
 func (r *RecordClient) Control(ctx context.Context, c pnio.ControlBlock) error {
+	if class, restricted := controlOp(c.Type); restricted {
+		if err := r.permitted(ctx, class, c.ARUUID, Record{}); err != nil {
+			return err
+		}
+	}
 	op := pnio.OpControl
 	if c.Type == pnio.BlockReleaseReq {
 		op = pnio.OpRelease
@@ -233,6 +263,9 @@ func (r *RecordClient) Control(ctx context.Context, c pnio.ControlBlock) error {
 
 // Connect sends a Connect request and returns the decoded response.
 func (r *RecordClient) Connect(ctx context.Context, req *pnio.ConnectRequest) (*pnio.ConnectResponse, error) {
+	if err := r.permitted(ctx, OpConnect, req.AR.ARUUID, Record{}); err != nil {
+		return nil, err
+	}
 	body, err := encodeSafely(func() ([]byte, error) { return req.Append(nil), nil })
 	if err != nil {
 		return nil, fmt.Errorf("controller: connect: %w", err)

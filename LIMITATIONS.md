@@ -421,7 +421,7 @@ What has none, and why:
 | Cyclic frames | none per frame | decided with the Connect: the AR owns its submodules. Per frame the device compares the source MAC address, the cycle counter and the length with the AR and counts what it drops (`Device.Stats`); a callback per frame would cost time on the cyclic goroutines and could miss the watchdog |
 | Alarms and AlarmAcks of an AR | none | they belong to the AR the Connect granted; the protocol has no refusal for them |
 | ApplicationReady (device to controller) | `Handler.PrmEnd` on the device; none on the controller | the controller acknowledges the device's ApplicationReady of the AR it made |
-| What a controller sends (Connect, Read, Write, Control, DCP Set) | none: no allow-list of the operations the application may send | the application calls each one explicitly; a deployment that needs one table of what its components may issue wraps the calls |
+| What a controller sends (Connect, Read, Write, Control, DCP Set) | the application's allow-list, `controller.Allowlist` and `dcp.SetAllowlist` (since v0.27.0; [SECURITY.md](SECURITY.md#what-a-controller-may-send)) | a local restriction by operation class, record index range and DCP block; it does not cover Release, DCP Identify and Get, alarm acknowledgements, the answer to ApplicationReady, the cyclic outputs and calls made directly on `Controller.RPC()` |
 | SNMP | the read community (`SNMPConfig.Community`) | the agent is read-only |
 
 Exemptions inside a class: a request the device refuses itself (a
@@ -433,10 +433,9 @@ decision sees is a claim or a network address, and a Read, Write or Control
 needs only the AR UUID (and for a Control the session key), both sent in
 clear by the protocol.
 
-`rpc.Server` does not guard its `rpc.Handler`: the device's handler is the
-library's, and guards the application's callbacks itself. An application
-that serves its own interface on an `rpc.Server` keeps its handler from
-panicking or calling `runtime.Goexit`.
+`rpc.Server` runs every `rpc.Handler` guarded (since v0.27.0): one that
+panics or calls `runtime.Goexit` is answered with a FAULT and counted. What
+such a handler changed before it failed is not undone.
 
 ## Verification
 
