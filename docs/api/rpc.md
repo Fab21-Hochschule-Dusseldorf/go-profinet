@@ -295,6 +295,8 @@ type Handler interface {
 
 Handler serves the calls of one interface. A returned \*Fault is sent as a FAULT (or REJECT); any other error as a FAULT with StatusFaultUnspec.
 
+The server runs each call of ServeRPC on a goroutine of its own and waits for it. A call that panics or ends its goroutine (runtime.Goexit) is answered with a FAULT with StatusFaultUnspec, whatever it had built: it grants nothing. The failure is logged and counted (ServerStats.HandlerFailures), the activity is answered and free for its next call, the worker is released, and the server goes on. What the handler changed before it failed stays changed: the server cannot undo it.
+
 ### type HandlerFunc
 
 ```go
@@ -525,6 +527,9 @@ ServerOptions configure a [Server](#type-server).
 ```go
 type ServerStats struct {
 	Requests, Retransmits, Malformed, Rejected, Busy uint64
+	// HandlerFailures counts the calls whose handler panicked or ended
+	// its goroutine (runtime.Goexit); each was answered with a FAULT.
+	HandlerFailures uint64
 }
 ```
 

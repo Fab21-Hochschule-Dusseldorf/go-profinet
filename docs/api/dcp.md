@@ -384,6 +384,14 @@ func NewClient(mux *l2.Mux, opts ClientOptions) (*Client, error)
 
 NewClient starts a requester on mux.
 
+#### func (Client) Allows
+
+```go
+func (c *Client) Allows(b BlockID) bool
+```
+
+Allows reports whether the client's allow-list (ClientOptions.Allowed) lets a Set carry block b. It is true for every block without one, and for the transaction brackets Control/Start and Control/Stop.
+
 #### func (Client) Close
 
 ```go
@@ -458,6 +466,8 @@ func (c *Client) Set(ctx context.Context, dst ethernet.MAC, blocks ...SetBlock) 
 
 Set writes blocks to the device with MAC address dst. It returns a \*SetError for the first block the device rejected, and an error matching profinet.ErrMalformed when a block is not acknowledged.
 
+A block the client's allow-list (ClientOptions.Allowed) does not allow refuses the request with a \*NotAllowedError before anything is sent.
+
 Set changes the configuration of an industrial device. Only call it on an explicit request of the user.
 
 #### func (Client) SetDHCP
@@ -506,6 +516,10 @@ type ClientOptions struct {
 	Retries int
 	// Logger receives diagnostics. nil logs nothing.
 	Logger profinet.Logger
+	// Allowed restricts the Set blocks the client sends (see
+	// [SetAllowlist]); nil restricts nothing. NewClient keeps a copy:
+	// changing the allow-list afterwards changes nothing.
+	Allowed *SetAllowlist
 }
 ```
 
@@ -963,6 +977,30 @@ func (id *Identity) String() string
 
 String returns a one-line summary of the identity.
 
+### type NotAllowedError
+
+```go
+type NotAllowedError struct {
+	Block BlockID
+}
+```
+
+NotAllowedError is the error of a Set request a [SetAllowlist](#type-setallowlist) refused: Block is the first block it does not allow. It matches profinet.ErrNotAllowed.
+
+#### func (NotAllowedError) Error
+
+```go
+func (e *NotAllowedError) Error() string
+```
+
+#### func (NotAllowedError) Unwrap
+
+```go
+func (e *NotAllowedError) Unwrap() error
+```
+
+Unwrap returns profinet.ErrNotAllowed.
+
 ### type Option
 
 ```go
@@ -1211,6 +1249,28 @@ Service types.
 func (t ServiceType) String() string
 ```
 
+### type SetAllowlist
+
+```go
+type SetAllowlist struct {
+	// Blocks are the blocks (option and suboption) a Set may carry, for
+	// example DeviceName and IPParameter. A DHCP option is the block of
+	// its code (DHCPParameter.BlockID).
+	Blocks []BlockID
+	// Refused receives a fact for each Set request the allow-list
+	// refused, on the goroutine of the call, before the call returns. It
+	// must not block. One that panics or ends its goroutine
+	// (runtime.Goexit) is logged, and the refusal stands.
+	Refused func(SetRefusal)
+}
+```
+
+SetAllowlist restricts the Set blocks a [Client](#type-client) sends (ClientOptions.Allowed): a local measure of the application, checked before anything is sent. A Set request with a block outside Blocks is refused as a whole with a \*NotAllowedError (profinet.ErrNotAllowed); the device sees nothing.
+
+It covers every Set of the client: Set, SetName, SetIP, SetDHCP, Signal and ResetToFactory. The transaction brackets Control/Start and Control/Stop, which change nothing, are not checked. Identify and Get, which read, are not covered: DCP answers them to whoever asks.
+
+A nil \*SetAllowlist (the default) restricts nothing. A SetAllowlist with no Blocks allows no Set.
+
 ### type SetBlock
 
 ```go
@@ -1250,6 +1310,24 @@ func (e *SetError) Is(target error) bool
 ```
 
 Is makes a SetError match profinet.ErrRejected, and profinet.ErrUnsupported for the codes that report an unsupported option.
+
+### type SetRefusal
+
+```go
+type SetRefusal struct {
+	Time time.Time
+	// Dst is the device's MAC address the request was for.
+	Dst ethernet.MAC
+	// Block is the first block of the request the allow-list refused,
+	// Qualifier its BlockQualifier.
+	Block     BlockID
+	Qualifier uint16
+	// Err is the *NotAllowedError the call returns.
+	Err error
+}
+```
+
+SetRefusal is the fact of a Set request a [SetAllowlist](#type-setallowlist) refused. The stage is "refused before sending": nothing reached the device.
 
 ### type SetRequest
 

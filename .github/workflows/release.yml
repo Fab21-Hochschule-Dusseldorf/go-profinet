@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   release:
-    uses: otfabric/.github/.github/workflows/go-package-release.yml@v3.8.0
+    uses: otfabric/.github/.github/workflows/go-package-release.yml@v3.9.0
     with:
       bump: ${{ inputs.bump }}
       release-name-prefix: go-profinet

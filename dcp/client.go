@@ -13,6 +13,7 @@ import (
 
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/ethernet"
+	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/l2"
 )
 
@@ -49,15 +50,20 @@ type ClientOptions struct {
 	Retries int
 	// Logger receives diagnostics. nil logs nothing.
 	Logger profinet.Logger
+	// Allowed restricts the Set blocks the client sends (see
+	// [SetAllowlist]); nil restricts nothing. NewClient keeps a copy:
+	// changing the allow-list afterwards changes nothing.
+	Allowed *SetAllowlist
 }
 
 // Client is a DCP requester on one port. It is safe for concurrent use;
 // every request has its own transaction ID.
 type Client struct {
-	mux  *l2.Mux
-	sub  *l2.Subscription
-	opts ClientOptions
-	log  profinet.Logger
+	mux   *l2.Mux
+	sub   *l2.Subscription
+	opts  ClientOptions
+	log   profinet.Logger
+	allow *setAllow
 
 	xid atomic.Uint32
 
@@ -101,6 +107,7 @@ func NewClient(mux *l2.Mux, opts ClientOptions) (*Client, error) {
 		sub:     sub,
 		opts:    opts,
 		log:     log,
+		allow:   newSetAllow(opts.Allowed),
 		pending: make(map[uint32]chan response),
 		cancel:  cancel,
 		done:    make(chan struct{}),
@@ -334,7 +341,7 @@ func (c *Client) collect(ctx context.Context, ch <-chan response, timeout <-chan
 			id, err := ParseIdentity(r.src, r.frame.Blocks)
 			if err != nil {
 				c.malformed.Add(1)
-				c.log.Debugf("dcp: identify response from %s: %v", r.src, err)
+				logx.Log(ctx, c.log, logx.Debug, "dcp: identify response dropped", "source", r.src, "error", err)
 				continue
 			}
 			if limit <= 0 && len(out) >= bound {
@@ -468,11 +475,17 @@ type SetBlock struct {
 // *SetError for the first block the device rejected, and an error
 // matching profinet.ErrMalformed when a block is not acknowledged.
 //
+// A block the client's allow-list (ClientOptions.Allowed) does not allow
+// refuses the request with a *NotAllowedError before anything is sent.
+//
 // Set changes the configuration of an industrial device. Only call it on
 // an explicit request of the user.
 func (c *Client) Set(ctx context.Context, dst ethernet.MAC, blocks ...SetBlock) error {
 	if len(blocks) == 0 {
 		return fmt.Errorf("dcp: set: %w: no blocks", profinet.ErrInvalidConfig)
+	}
+	if err := c.permitted(ctx, dst, blocks); err != nil {
+		return err
 	}
 	f := Frame{Service: ServiceSet}
 	for _, b := range blocks {

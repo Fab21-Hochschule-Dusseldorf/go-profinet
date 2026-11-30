@@ -159,8 +159,8 @@ libraries (go-modbus, go-ethernetip, go-canbus, …):
 | Area | go-profinet | Where |
 |---|---|---|
 | Dependencies | the standard library only; no cgo | `go.mod` |
-| Errors | eleven sentinels in the root package (`ErrTimeout`, `ErrNotFound`, `ErrRejected`, …); typed errors that carry the protocol's codes (`*pnio.StatusError`, `*dcp.SetError`, `*rpc.Fault`, `*gsdml.ValidationError`) and match the sentinels with `errors.Is` | [ERRORS.md](../ERRORS.md) |
-| Logging | `profinet.Logger`, `FieldLogger` (structured), `ContextLogger`; adapters for `log/slog` and `log`; silent by default, never per cyclic frame | [OBSERVABILITY.md](../OBSERVABILITY.md) |
+| Errors | twelve sentinels in the root package (`ErrTimeout`, `ErrNotFound`, `ErrRejected`, …); typed errors that carry the protocol's codes (`*pnio.StatusError`, `*dcp.SetError`, `*rpc.Fault`, `*gsdml.ValidationError`) and match the sentinels with `errors.Is` | [ERRORS.md](../ERRORS.md) |
+| Logging | `profinet.Logger`, `FieldLogger` (structured), `ContextLogger` (the entries of a request, with its context); adapters for `log/slog` and `log`; silent by default, never per cyclic frame | [OBSERVABILITY.md](../OBSERVABILITY.md) |
 | Metrics | `profinet.Metrics` callbacks on controllers and devices (state changes, connects, aborts, records with durations, alarms, retries) plus pull counters on every component | [OBSERVABILITY.md](../OBSERVABILITY.md#metrics), [examples/observability](../examples/observability/main.go) |
 | Retries and backoff | DCP retransmission, RPC retransmission with at-most-once execution, RTA retransmission, the controller's reconnection with `profinet.Backoff` (exponential, jitter); record calls are not retried behind the application's back | [ERRORS.md](../ERRORS.md#retries-and-backoff) |
 | Context and concurrency | every blocking call takes a `context.Context`; components are safe for concurrent use; `Close` waits for their goroutines | [API.md](../API.md#conventions) |

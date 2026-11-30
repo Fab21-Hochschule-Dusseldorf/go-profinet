@@ -78,6 +78,45 @@ type AlarmEvent struct {
 
 AlarmEvent is an alarm a device sent; the controller acknowledges it.
 
+### type Allowlist
+
+```go
+type Allowlist struct {
+	// Operations are the classes of operation allowed.
+	Operations []Operation
+	// ReadIndexes restricts OpRead and OpReadImplicit to these record
+	// indexes; empty allows every index of an allowed read.
+	ReadIndexes []IndexRange
+	// WriteIndexes restricts OpWrite to these record indexes, for each
+	// item of a WriteMultiple (the WriteMultiple's own index 0xE040 is
+	// not checked); empty allows every index of an allowed write.
+	WriteIndexes []IndexRange
+	// DCPBlocks restricts OpDCPSet to these blocks (option and
+	// suboption); empty allows every block of an allowed DCP Set. Only
+	// Config.Allowed uses it; a RecordClient sends no DCP.
+	DCPBlocks []dcp.BlockID
+	// Refused receives a fact for each request the allow-list refused,
+	// on the goroutine of the call, before the call returns: the
+	// application's goroutine, or the lifecycle goroutine of a device.
+	// It must not block. One that panics or ends its goroutine
+	// (runtime.Goexit) is logged, and the refusal stands.
+	Refused func(Refusal)
+}
+```
+
+Allowlist restricts what a controller sends ([Config.Allowed](#func-config-allowed)) or what a [RecordClient](#type-recordclient) sends ([RecordClientOptions.Allowed](#func-recordclientoptions-allowed)): a local measure of the application, checked before anything is sent. A request outside it is refused with a \*NotAllowedError (profinet.ErrNotAllowed), the device sees nothing, and the refusal is reported as a [Refusal](#type-refusal).
+
+What it covers: every Connect, Read, ReadImplicit, Write, WriteMultiple and Control of a RecordClient, which is what the controller's devices, OpenSupervisor and CheckTopology send through; and, as Config.Allowed, every DCP Set of the controller's DCP requester (OpDCPSet, DCPBlocks). What it does not cover, and why:
+
+  - Release: it ends what a Connect granted; refusing it would only keep the device's resources until its timeout.
+  - DCP Identify and Get: they read, and DCP answers whoever asks; the controller needs Identify to find its devices.
+  - The acknowledgements of the device's alarms, the answer to its ApplicationReady and the cyclic output frames: they belong to an AR the Connect established.
+  - Calls made directly on the rpc.Client of Controller.RPC.
+
+The controller checks the startup of a device in AddDevice and a re-parameterization in Reparameterize before it sends anything: a device whose Connect, parameter writes, PrmEnd or IP assignment the allow-list refuses is not added (an error matching both profinet.ErrInvalidConfig and profinet.ErrNotAllowed, without a Refusal: it is a configuration, not a request), so its lifecycle never retries what it may not send.
+
+A nil \*Allowlist (the default) restricts nothing. An Allowlist with no Operations allows nothing it covers.
+
 ### type Config
 
 ```go
@@ -107,7 +146,15 @@ type Config struct {
 	Logger profinet.Logger
 	// Metrics receives the state changes, connects, aborts, record
 	// accesses, alarms and retries of every device. nil collects nothing.
+	// A request an allow-list refused is not a record access: it is
+	// reported to Allowed.Refused only.
 	Metrics profinet.Metrics
+	// Allowed restricts what the controller sends: the Connect, record
+	// reads and writes and Controls of its devices, CheckTopology and
+	// OpenSupervisor, and, through OpDCPSet and DCPBlocks, the DCP Sets
+	// of Controller.DCP (see [Allowlist]). nil restricts nothing. New
+	// keeps a copy. Set it or DCP.Allowed, not both.
+	Allowed *Allowlist
 }
 ```
 
@@ -517,6 +564,16 @@ type IOCRInfo struct {
 
 IOCRInfo describes one IOCR of an AR.
 
+### type IndexRange
+
+```go
+type IndexRange struct {
+	First, Last pnio.Index
+}
+```
+
+IndexRange is the record indexes First to Last, both included.
+
 ### type Link
 
 ```go
@@ -574,6 +631,75 @@ type MRPSetting struct {
 ```
 
 MRPSetting is the media redundancy role a controller gives a device: it writes PDInterfaceMrpDataAdjust to the interface and PDPortMrpDataAdjust to the two ring ports before Parameters.
+
+### type NotAllowedError
+
+```go
+type NotAllowedError struct {
+	Op Operation
+	// Record is the record of OpRead, OpReadImplicit and OpWrite.
+	Record Record
+}
+```
+
+NotAllowedError is the error of a request an [Allowlist](#type-allowlist) refused. It matches profinet.ErrNotAllowed.
+
+#### func (NotAllowedError) Error
+
+```go
+func (e *NotAllowedError) Error() string
+```
+
+#### func (NotAllowedError) Unwrap
+
+```go
+func (e *NotAllowedError) Unwrap() error
+```
+
+Unwrap returns profinet.ErrNotAllowed.
+
+### type Operation
+
+```go
+type Operation uint8
+```
+
+Operation is a class of operation a controller or a [RecordClient](#type-recordclient) sends, as an [Allowlist](#type-allowlist) sees it.
+
+```go
+const (
+	// OpConnect establishes an AR: the IOCAR of a device the controller
+	// connects, a device access AR (OpenSupervisor), RecordClient.Connect.
+	OpConnect Operation = iota + 1
+	// OpRead reads a record within an AR.
+	OpRead
+	// OpReadImplicit reads a record without an AR (a Read with a nil AR
+	// UUID; CheckTopology).
+	OpReadImplicit
+	// OpWrite writes a record; each item of a WriteMultiple is one OpWrite.
+	OpWrite
+	// OpPrmBegin is the Control PrmBegin of a re-parameterization.
+	OpPrmBegin
+	// OpPrmEnd is the Control PrmEnd that ends a parameterization, of the
+	// AR or of a submodule handed over to it (PrmEnd plug).
+	OpPrmEnd
+	// OpOtherControl is a Control with any other block than PrmBegin,
+	// PrmEnd, PrmEnd plug and Release (RecordClient.Control); the
+	// controller sends none itself.
+	OpOtherControl
+	// OpDCPSet is a DCP Set: a name, an IP suite (DeviceConfig.AssignIP),
+	// a DHCP option, Signal, ResetToFactory, sent through Controller.DCP.
+	OpDCPSet
+)
+```
+
+The operations an Allowlist restricts.
+
+#### func (Operation) String
+
+```go
+func (o Operation) String() string
+```
 
 ### type Parameter
 
@@ -642,11 +768,18 @@ func (rec Record) String() string
 
 ```go
 type RecordClient struct {
-	// contains filtered or unexported fields
+
+	// allow restricts what the client sends; nil allows everything.
+
+	// station names the controller's device in a Refusal; empty for a
+	// client of the application's.
+
 }
 ```
 
 RecordClient performs the acyclic PNIO services of one device: Read, Write, ReadImplicit, Control and Release. It is safe for concurrent use.
+
+With an allow-list (NewRecordClientWith, or the controller's Config.Allowed) every call is checked against it before anything is sent; a refused one returns a \*NotAllowedError.
 
 #### func NewRecordClient
 
@@ -655,6 +788,14 @@ func NewRecordClient(c *rpc.Client, addr net.Addr, object rpc.UUID) *RecordClien
 ```
 
 NewRecordClient returns a client for the device at addr (its RPC endpoint, port 34964) with PNIO object UUID object (see pnio.ObjectUUID). Its calls share one RPC activity, as the calls of one AR must; they run one at a time.
+
+#### func NewRecordClientWith
+
+```go
+func NewRecordClientWith(c *rpc.Client, addr net.Addr, object rpc.UUID, opts RecordClientOptions) (*RecordClient, error)
+```
+
+NewRecordClientWith is [NewRecordClient](#func-newrecordclient) with options. It returns an error matching profinet.ErrInvalidConfig for an allow-list with an unknown operation or an index range whose First is after its Last.
 
 #### func (RecordClient) Addr
 
@@ -678,7 +819,7 @@ Connect sends a Connect request and returns the decoded response.
 func (r *RecordClient) Control(ctx context.Context, c pnio.ControlBlock) error
 ```
 
-Control sends a control block (PrmEnd, PrmBegin) and checks the Done acknowledgement.
+Control sends a control block (PrmEnd, PrmBegin) and checks the Done acknowledgement. An allow-list never restricts a Release.
 
 #### func (RecordClient) OpenSupervisor
 
@@ -742,7 +883,52 @@ Write writes a record within an AR.
 func (r *RecordClient) WriteMultiple(ctx context.Context, ar rpc.UUID, items []WriteItem) ([]pnio.Status, error)
 ```
 
-WriteMultiple writes several records in one call (index 0xE040). It returns the status of each item; err reports a transport failure or a failed call without per-item results.
+WriteMultiple writes several records in one call (index 0xE040). It returns the status of each item; err reports a transport failure or a failed call without per-item results. With an allow-list, each item is checked as one OpWrite, and one item it refuses refuses the call.
+
+### type RecordClientOptions
+
+```go
+type RecordClientOptions struct {
+	// Allowed restricts what the client sends (see [Allowlist]); nil
+	// restricts nothing. The client keeps a copy.
+	Allowed *Allowlist
+	// Logger receives the client's diagnostics: its refusals. nil logs
+	// nothing.
+	Logger profinet.Logger
+}
+```
+
+RecordClientOptions configure a [RecordClient](#type-recordclient) ([NewRecordClientWith](#func-newrecordclientwith)).
+
+### type Refusal
+
+```go
+type Refusal struct {
+	Time time.Time
+	Op   Operation
+	// Station is the station name of the controller's device the request
+	// was for; empty for a RecordClient of the application's and for a
+	// DCP Set.
+	Station string
+	// Addr is the device's RPC address; nil for OpDCPSet.
+	Addr net.Addr
+	// MAC is the device's MAC address of OpDCPSet.
+	MAC ethernet.MAC
+	// AR is the AR UUID the request names (for a Connect, the one it
+	// asks for); nil for a ReadImplicit and a DCP Set.
+	AR rpc.UUID
+	// Record is the record of OpRead, OpReadImplicit and OpWrite (the
+	// first item refused of a WriteMultiple); Block the block of
+	// OpDCPSet.
+	Record Record
+	Block  dcp.BlockID
+	// Err is the error the call returns: a *NotAllowedError, or a
+	// *dcp.NotAllowedError for OpDCPSet.
+	Err error
+}
+```
+
+Refusal is the fact of a request an [Allowlist](#type-allowlist) refused. The stage is "refused before sending": nothing reached the device.
 
 ### type SRSetting
 

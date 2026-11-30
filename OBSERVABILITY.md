@@ -21,13 +21,37 @@ type Logger interface {
 `profinet.NewSlogLogger(handler)` adapts a `log/slog` handler,
 `profinet.NewStdLogger(*log.Logger)` the standard logger and
 `profinet.NopLogger()` discards. The library finds
-`profinet.FieldLogger` (`With`, `DebugKV`, …) by a type assertion on the
-configured logger and uses it for the DCP audit event alone (message
-`dcp audit`, fields `source`, `service`, `outcome`, `block`, `qualifier`,
-`error`); every other entry goes through the printf methods.
-`NewSlogFieldLogger` provides one. A wrapper around such a logger must
-implement `FieldLogger` itself to keep the fields. `profinet.ContextLogger`
-is not used yet.
+`profinet.ContextLogger` (`InfoContext`, …) and `profinet.FieldLogger`
+(`With`, `DebugKV`, …) by a type assertion on the configured logger;
+`NewSlogLogger` and `NewSlogFieldLogger` implement both. A wrapper around
+such a logger must implement them itself to keep the fields and the
+context.
+
+- The entries that belong to a request (below) are a constant message with
+  fields. They go to `ContextLogger` with the request's context, so that a
+  handler can take trace and span identifiers from it; without one to
+  `FieldLogger`; without that to the printf method of their level, as one
+  line `message key=value ...`.
+- The DCP audit event goes to `FieldLogger` (message `dcp audit`, fields
+  `source`, `service`, `outcome`, `block`, `qualifier`, `error`), else to
+  `Infof`.
+- Every other entry (lifecycles, background goroutines, the transports)
+  goes through the printf methods.
+
+| Message | Level | Fields | Context |
+|---|---|---|---|
+| `rpc: handler failed` | Warn | `opnum`, `source`, `error` | the handler's: an `rpc.Handler` panicked or called `runtime.Goexit` |
+| `rpc: handler error`, `rpc: response not sent` | Warn | `opnum`, `source`, `error` | the handler's |
+| `device: connect rejected` | Warn | `source`, `error` | the Connect's (the RPC handler's) |
+| `device: connect: input IOCR does not fit`, `… output IOCR …` | Warn | `source`, `error` | the Connect's |
+| `device: AR established` | Info | `ar`, `type`, `controller`, `source` | the Connect's |
+| `device: decision failed` | Warn | `op`, `source`, `error` | the decision's (`Config.Authorize`) |
+| `device: undelivered diagnosis alarms dropped` | Info | `slot`, `subslot`, `dropped` | the caller's of `AddDiagnosis` or `RemoveDiagnosis`; the device's own for a port mismatch it found |
+| `dcp: Set decision failed` | Warn | `source`, `block`, `error` | the decision's (`Policy.Authorize`) |
+| `dcp: identify response dropped` | Debug | `source`, `error` | the caller's of `Identify` |
+| `dcp: set not allowed`, `dcp: SetAllowlist.Refused failed` | Warn | `dst`, `block`; `error` | the caller's of the Set |
+| `controller: not allowed`, `controller: Allowlist.Refused failed` | Warn | `op`, `station`, `addr`, `record`; `error` | the caller's of the refused call |
+| `controller: re-parameterized` | Info | `station`, `parameters` | the caller's of `Reparameterize` |
 
 | Level | What is logged |
 |-------|----------------|
@@ -54,7 +78,7 @@ logged and changes nothing the library does.
 | `OnStateChange(station, from, to, err)` | every lifecycle transition of a device (`Offline` … `Running`, `Stopped`), with the error of a failure | every AR transition (`Parameterizing` … `Data`, `Closed`) |
 | `OnConnect(station, d, err)` | a Connect answered or failed, with its round trip | a Connect from a controller decided, before its answer is sent (err: the refusal) |
 | `OnAbort(station, err)` | an AR that ended without a release (watchdog, abort by the device, lost AR) | an AR aborted (data hold, CM activity timeout, alarm transport) |
-| `OnRecord(station, op, index, d, err)` | `ReadRecord`, `WriteRecord`, `WriteMultiple` (index 0xE040), `ReadIM0`, `ReadDiagnosis` | every Read, ReadImplicit and Write it served, before its answer is sent (err: the refusal) |
+| `OnRecord(station, op, index, d, err)` | `ReadRecord`, `WriteRecord`, `WriteMultiple` (index 0xE040), `ReadIM0`, `ReadDiagnosis`; not one the allow-list refused, which was not sent (`Allowlist.Refused` reports it) | every Read, ReadImplicit and Write it served, before its answer is sent (err: the refusal) |
 | `OnAlarm(station, type, high)` | every alarm received | every alarm sent |
 | `OnRetry(station, attempt, wait, err)` | the next connection attempt after a failure and its backoff | — |
 
@@ -72,7 +96,7 @@ keeps Prometheus-style counters this way.
 | `dcp.Responder` | `Stats()` | `Identify`, `Get`, `Set`, `Malformed`, `Ignored` (not for this station), `RateLimited`, `Refused` (Set blocks refused, including those answered with "resource error" during another requester's transaction) |
 | `lldp.Agent` | `Sent()`, `Malformed()` | LLDP frames sent, frames that did not decode |
 | `rpc.Client` | `Malformed()`, `Foreign()` | packets that did not decode, packets for a call from another host than the called one (dropped) |
-| `rpc.Server` | `Stats()` | `Requests`, `Retransmits` (answered from the response cache), `Malformed`, `Rejected`, `Busy` |
+| `rpc.Server` | `Stats()` | `Requests`, `Retransmits` (answered from the response cache), `Malformed`, `Rejected`, `Busy`, `HandlerFailures` (calls whose handler panicked or called `runtime.Goexit`, answered with a FAULT) |
 | `alarm.Manager` | `Malformed()`, `Unknown()` | RTA PDUs that did not decode, PDUs for no endpoint |
 | `alarm.Endpoint` | `Stats()` | `Sent`, `Received`, `Retransmits`, `Duplicates`, `OutOfSequence`, `Acks`, `Nacks`, `Busy` |
 | `rt.Provider` | `Stats()` | `Sent`, `SendErrors` |
@@ -117,6 +141,9 @@ drops.
 | A Connect refused, for any reason (malformed, `MaxARs`, a decision, a state conflict) | `device.Config.Events`, `EventConnectRefused` (`Status`, `Err`) | `Source`, the claimed `ARUUID` | answer built; whether the controller received it is not known |
 | An AR admitted, re-parameterized and closed with its reason | `device.Handler.StateChanged` (`ARInfo.CloseReason`: the abort reason, 0 after a release) | `ARInfo.ID`, which the device never reuses; `ARInfo.UUID` is reused by a rerun | the transition the device made |
 | A DCP Set block applied, refused, denied by `Policy.Authorize`, refused read-only; a source rate-limited; an unsupported request | `dcp.Policy.Audit`, `AuditEvent.Outcome` | the claimed source MAC address | applied means the station returned success; refused and denied mean the answer built |
+| A request a controller or `RecordClient` may not send (`controller.Allowlist`): a Connect, Read, ReadImplicit, Write, Control, DCP Set | `Allowlist.Refused`, `controller.Refusal` (`Op`, `Record`, `Block`, `Err`) | `Station` (the controller's device), `Addr`, `AR`, `MAC` for a DCP Set | refused before sending: the device saw nothing |
+| A DCP Set a requester may not send (`dcp.SetAllowlist`) | `SetAllowlist.Refused`, `dcp.SetRefusal` (`Block`, `Qualifier`, `Err`) | `Dst` | refused before sending |
+| An `rpc.Handler` that panicked or called `runtime.Goexit` | `rpc.Server.Stats().HandlerFailures` and the entry `rpc: handler failed` | none: an aggregate counter | answered with a FAULT |
 | Input that breaks framing or sequence; limits reached | the counters above (`Malformed`, `WrongSource`, `Stale`, `Unknown`, `Busy`, `RateLimited`, `Overflow`) | none: aggregate counters | counted when dropped |
 
 Keys: `ARInfo.ID` numbers the ARs of a device from 1 and is never reused

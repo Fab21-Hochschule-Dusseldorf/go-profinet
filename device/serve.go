@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-profinet"
+	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/pnio"
 	"github.com/otfabric/go-profinet/rpc"
 )
@@ -45,7 +46,7 @@ func (d *Device) serveRPC(ctx context.Context, req *rpc.Request) ([]byte, error)
 		resp, err := d.connect(ctx, req.Addr, &creq)
 		d.met.OnConnect(creq.AR.StationName, time.Since(start), err)
 		if err != nil {
-			d.log.Warnf("device: connect from %s rejected: %v", req.Addr, err)
+			logx.Log(ctx, d.log, logx.Warn, "device: connect rejected", "source", req.Addr, "error", err)
 			d.connectRefused(req.Addr, creq.AR.ARUUID, err)
 			return d.statusResponse(o, op, err, argsMax), nil
 		}

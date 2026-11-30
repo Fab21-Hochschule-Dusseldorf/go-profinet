@@ -10,6 +10,7 @@ import (
 
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/alarm"
+	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/pnio"
 )
 
@@ -444,7 +445,7 @@ func (d *Device) reportDiag(ctx context.Context, k key, owner *ar, notes []diagN
 			return err
 		}
 		if len(rest) > maxOwedDiag {
-			d.log.Infof("device: diagnosis %d/%d: %d undelivered alarms dropped", k.slot, k.subslot, len(rest)-maxOwedDiag)
+			logx.Log(ctx, d.log, logx.Info, "device: undelivered diagnosis alarms dropped", "slot", k.slot, "subslot", k.subslot, "dropped", len(rest)-maxOwedDiag)
 			rest = rest[len(rest)-maxOwedDiag:]
 		}
 		d.mu.Lock()

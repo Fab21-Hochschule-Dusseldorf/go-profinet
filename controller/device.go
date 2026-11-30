@@ -20,6 +20,7 @@ import (
 	"github.com/otfabric/go-profinet/dcp"
 	"github.com/otfabric/go-profinet/ethernet"
 	"github.com/otfabric/go-profinet/internal/guard"
+	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/model"
 	"github.com/otfabric/go-profinet/pnio"
 	"github.com/otfabric/go-profinet/rpc"
@@ -367,6 +368,9 @@ func (c *Controller) AddDevice(cfg DeviceConfig) (*Device, error) {
 	if cfg.ReconnectJitter < 0 || cfg.ReconnectJitter > 1 {
 		return nil, fmt.Errorf("controller: %w: device %q: reconnect jitter %v (0 to 1)", profinet.ErrInvalidConfig, cfg.StationName, cfg.ReconnectJitter)
 	}
+	if err := c.startupAllowed(&cfg); err != nil {
+		return nil, err
+	}
 	d := &Device{
 		c:         c,
 		cfg:       cfg,
@@ -583,7 +587,7 @@ func (d *Device) ReadRecord(ctx context.Context, rec Record, maxLen uint32) ([]b
 	start := time.Now()
 	b, err := a.records.Read(ctx, a.uuid, rec, maxLen)
 	err = d.lost(a, err)
-	d.c.met.OnRecord(d.cfg.StationName, "read", uint16(rec.Index), time.Since(start), err)
+	d.onRecord("read", rec.Index, start, err)
 	return b, err
 }
 
@@ -595,7 +599,7 @@ func (d *Device) WriteRecord(ctx context.Context, rec Record, data []byte) error
 	}
 	start := time.Now()
 	err = d.lost(a, a.records.Write(ctx, a.uuid, rec, data))
-	d.c.met.OnRecord(d.cfg.StationName, "write", uint16(rec.Index), time.Since(start), err)
+	d.onRecord("write", rec.Index, start, err)
 	return err
 }
 
@@ -615,7 +619,7 @@ func (d *Device) WriteMultiple(ctx context.Context, items []WriteItem) ([]pnio.S
 	} else {
 		err = d.lost(a, err)
 	}
-	d.c.met.OnRecord(d.cfg.StationName, "write", uint16(pnio.IndexWriteMultiple), time.Since(start), err)
+	d.onRecord("write", pnio.IndexWriteMultiple, start, err)
 	return sts, err
 }
 
@@ -628,7 +632,7 @@ func (d *Device) ReadIM0(ctx context.Context) (pnio.IM0, error) {
 	start := time.Now()
 	im0, err := a.records.ReadIM0(ctx, a.uuid, 0, model.SubslotDAP)
 	err = d.lost(a, err)
-	d.c.met.OnRecord(d.cfg.StationName, "read", uint16(pnio.IndexIM0), time.Since(start), err)
+	d.onRecord("read", pnio.IndexIM0, start, err)
 	return im0, err
 }
 
@@ -641,8 +645,17 @@ func (d *Device) ReadDiagnosis(ctx context.Context) ([]pnio.DiagnosisData, error
 	start := time.Now()
 	diag, err := a.records.ReadDiagnosis(ctx, a.uuid, 0, 0, false)
 	err = d.lost(a, err)
-	d.c.met.OnRecord(d.cfg.StationName, "read", uint16(pnio.IndexDiagDMQSDevice), time.Since(start), err)
+	d.onRecord("read", pnio.IndexDiagDMQSDevice, start, err)
 	return diag, err
+}
+
+// onRecord reports a record access to Metrics. A request the allow-list
+// refused was not sent: it is no access, and its Refusal reports it.
+func (d *Device) onRecord(op string, index pnio.Index, start time.Time, err error) {
+	if errors.Is(err, profinet.ErrNotAllowed) {
+		return
+	}
+	d.c.met.OnRecord(d.cfg.StationName, op, uint16(index), time.Since(start), err)
 }
 
 // lost ends the AR when the device answered a call within it with "AR UUID
@@ -929,7 +942,7 @@ func (d *Device) connect(ctx context.Context, id dcp.Identity) (*arState, error)
 	}
 	addr := &net.UDPAddr{IP: id.IP.Addr.AsSlice(), Port: rpc.Port}
 	a.addr = addr
-	a.records = NewRecordClient(d.c.rpcCli, addr, pnio.ObjectUUID(max(id.Instance, 1), id.DeviceID, id.VendorID))
+	a.records = d.c.recordClient(addr, pnio.ObjectUUID(max(id.Instance, 1), id.DeviceID, id.VendorID), cfg.StationName)
 	tag := uint16(6) << 13
 	iocr := func(t pnio.IOCRType, frameID uint16, l rt.Layout, ref uint16) pnio.IOCRBlockReq {
 		return pnio.IOCRBlockReq{
@@ -1357,6 +1370,19 @@ func (d *Device) Reparameterize(ctx context.Context, params []Parameter) error {
 	if !running {
 		return fmt.Errorf("controller: %s: re-parameterize: %w: not running", d.cfg.StationName, profinet.ErrInvalidState)
 	}
+	// The allow-list is asked about every step before the first is
+	// sent: a refusal after PrmBegin would leave the AR parameterizing.
+	steps := []Refusal{{Op: OpPrmBegin}}
+	for _, p := range params {
+		steps = append(steps, Refusal{Op: OpWrite, Record: d.record(p)})
+	}
+	steps = append(steps, Refusal{Op: OpPrmEnd})
+	for _, r := range steps {
+		r.Station, r.Addr, r.AR = d.cfg.StationName, a.addr, a.uuid
+		if err := d.c.allow.check(ctx, r); err != nil {
+			return fmt.Errorf("controller: %s: re-parameterize: %w", d.cfg.StationName, err)
+		}
+	}
 	ready := make(chan struct{})
 	d.mu.Lock()
 	a.reAppReady = ready
@@ -1417,7 +1443,7 @@ func (d *Device) Reparameterize(ctx context.Context, params []Parameter) error {
 	defer t.Stop()
 	select {
 	case <-ready:
-		d.c.log.Infof("controller: %s: re-parameterized (%d parameters)", d.cfg.StationName, len(params))
+		logx.Log(ctx, d.c.log, logx.Info, "controller: re-parameterized", "station", d.cfg.StationName, "parameters", len(params))
 		return nil
 	case <-a.dead:
 		clear()
@@ -1441,11 +1467,15 @@ func (d *Device) parameters() []Parameter {
 	return d.cfg.Parameters
 }
 
-// record returns the address of a parameter: the API of the model's
-// submodule at its slot and subslot, API 0 when the model has none there.
-func (d *Device) record(p Parameter) Record {
+// record returns the address of a parameter (parameterRecord).
+func (d *Device) record(p Parameter) Record { return parameterRecord(d.cfg.Model, p) }
+
+// parameterRecord returns the address of a parameter: the API of the
+// model's submodule at its slot and subslot, API 0 when the model has none
+// there.
+func parameterRecord(m *model.Device, p Parameter) Record {
 	api := model.API
-	if sm, ok := d.cfg.Model.Submodule(p.Slot, p.Subslot); ok {
+	if sm, ok := m.Submodule(p.Slot, p.Subslot); ok {
 		api = sm.API
 	}
 	return Record{API: api, Slot: p.Slot, Subslot: p.Subslot, Index: p.Index}

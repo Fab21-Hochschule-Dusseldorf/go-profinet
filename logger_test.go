@@ -15,7 +15,7 @@ import (
 func TestSentinelsDistinct(t *testing.T) {
 	all := []error{
 		ErrClosed, ErrTimeout, ErrMalformed, ErrUnsupported, ErrInvalidConfig,
-		ErrInvalidState, ErrRejected, ErrAborted, ErrNotFound, ErrResourceExhausted, ErrLinkDown,
+		ErrInvalidState, ErrRejected, ErrAborted, ErrNotFound, ErrResourceExhausted, ErrLinkDown, ErrNotAllowed,
 	}
 	seen := map[string]bool{}
 	for i, a := range all {

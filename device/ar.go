@@ -15,6 +15,7 @@ import (
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/alarm"
 	"github.com/otfabric/go-profinet/ethernet"
+	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/model"
 	"github.com/otfabric/go-profinet/pnio"
 	"github.com/otfabric/go-profinet/rpc"
@@ -474,11 +475,11 @@ func (d *Device) connect(ctx context.Context, from net.Addr, req *pnio.ConnectRe
 		sh := shapes(req.Expected)
 		var err error
 		if inL, err = rt.LayoutFromIOCR(in, sh); err != nil {
-			d.log.Warnf("device: connect from %s: input IOCR: %v", from, err)
+			logx.Log(ctx, d.log, logx.Warn, "device: connect: input IOCR does not fit", "source", from, "error", err)
 			return fail(pnio.Code1IOCRBlock, 19)
 		}
 		if outL, err = rt.LayoutFromIOCR(out, sh); err != nil {
-			d.log.Warnf("device: connect from %s: output IOCR: %v", from, err)
+			logx.Log(ctx, d.log, logx.Warn, "device: connect: output IOCR does not fit", "source", from, "error", err)
 			return fail(pnio.Code1IOCRBlock, 19)
 		}
 	}
@@ -723,7 +724,7 @@ func (d *Device) connect(ctx context.Context, from net.Addr, req *pnio.ConnectRe
 		})
 		a.mu.Unlock()
 	}
-	d.log.Infof("device: AR %s (%s) established by %s at %s", a.uuid, a.typ, a.ctrlName, from)
+	logx.Log(ctx, d.log, logx.Info, "device: AR established", "ar", a.uuid, "type", a.typ, "controller", a.ctrlName, "source", from)
 	return resp, nil
 }
 

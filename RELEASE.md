@@ -26,6 +26,108 @@ section ending with a `---` line and no `---` line inside a section.
 
 ---
 
+## v0.27.0
+
+**Date:** 2026-11-30
+**Previous release:** v0.26.0
+
+## Summary
+
+The three items policy 1.7's review of v0.26.0 deferred: an allow-list
+of what a controller sends, a guard around the handler of a standalone
+`rpc.Server`, and `profinet.ContextLogger` support. All API changes are
+additions; the default behaviour is unchanged except that an `rpc.Handler`
+that panics no longer ends the process.
+
+## Changes
+
+### Added
+
+- **`controller.Allowlist`** (`controller.Config.Allowed`,
+  `controller.RecordClientOptions.Allowed` with `NewRecordClientWith`): a
+  local, opt-in restriction of what a controller or a `RecordClient`
+  sends, by operation class (`Operation`: `OpConnect`, `OpRead`,
+  `OpReadImplicit`, `OpWrite`, `OpPrmBegin`, `OpPrmEnd`,
+  `OpOtherControl`, `OpDCPSet`), by record index range for reads and
+  writes (`ReadIndexes`, `WriteIndexes` as `IndexRange`; each item of a
+  WriteMultiple), and by DCP Set block (`DCPBlocks`). A request outside it
+  returns a `*controller.NotAllowedError` before anything is sent, is
+  reported to `Allowlist.Refused` as a typed `controller.Refusal` (op,
+  station, address, AR UUID, record or block) and logged, and is not a
+  `Metrics.OnRecord`. `AddDevice` refuses a device whose startup (Connect,
+  parameter writes, PrmEnd, the DCP Set of its IP with `AssignIP`) it
+  does not allow, with an error matching `ErrInvalidConfig` and
+  `ErrNotAllowed`, so the lifecycle never retries what it may not send;
+  `Reparameterize` checks every step before PrmBegin. Release, DCP
+  Identify and Get, alarm acknowledgements, the answer to ApplicationReady
+  and the cyclic outputs are not restricted. nil restricts nothing, as
+  before. Modelled on go-ethernetip's `WithAllowedServices` and
+  go-s7comm's `WithAllowedJobs`.
+- **`dcp.SetAllowlist`** (`dcp.ClientOptions.Allowed`, `dcp.SetRefusal`,
+  `dcp.NotAllowedError`, `(*dcp.Client).Allows`): the same for the Set
+  blocks of a DCP requester; one block outside `Blocks` refuses the whole
+  Set. The controller derives it from `Config.Allowed`.
+- **`profinet.ErrNotAllowed`**: the sentinel both refusals match.
+- **`rpc.ServerStats.HandlerFailures`**: the calls whose handler panicked
+  or called `runtime.Goexit`.
+
+### Changed
+
+- **`rpc.Server` guards its handlers.** Each `Handler.ServeRPC` runs on a
+  goroutine of its own while the worker waits. One that panics or calls
+  `runtime.Goexit` is answered with a FAULT (`StatusFaultUnspec`), which
+  grants nothing, is logged and counted, and the activity is free for its
+  next call. Before, a panic ended the process and a `runtime.Goexit` left
+  the activity executing, so that its next call was rejected as busy. The
+  device's handler, which guards the application's callbacks itself, is
+  unaffected.
+- **`profinet.ContextLogger` is used.** The entries that belong to a
+  request (an RPC call a device or `rpc.Server` serves, a decision of
+  `Config.Authorize` or `Policy.Authorize`, a refusal of an allow-list, a
+  DCP Identify, a re-parameterization; OBSERVABILITY.md lists them) are a
+  constant message with fields, logged through `ContextLogger` with the
+  request's context when the logger implements it, else through
+  `FieldLogger`, else as `message key=value ...` through the printf
+  method. Their text changed accordingly (for example
+  `device: connect rejected source=… error=…` for
+  `device: connect from … rejected: …`).
+- The release workflow uses the shared `go-package-release.yml` v3.9.0.
+
+### Breaking
+
+None in the API. Behaviour: an `rpc.Handler` that panicked ended the
+process and now gets a FAULT answered; the text of the log entries listed
+above changed.
+
+### Tests
+
+- `controller`: `TestAllowlistRunning` (a running device: a write outside
+  the write indexes, a WriteMultiple with one such item, a read outside the
+  read indexes, a re-parameterization, another Control, CheckTopology's
+  implicit read and a DCP Set, each refused with its typed error and
+  Refusal, the device's RPC server receiving no request and `Metrics` no
+  record access; Close still releases the AR), `TestAllowlistStartup`
+  (every startup refusal of `AddDevice`, without a Refusal),
+  `TestRecordClientWith` (a device access AR, a Release never refused, a
+  `Refused` that panics or calls `runtime.Goexit`), `TestAllowlistConfig`,
+  `TestAllowlistDCPDerivation`, `TestAllowlistDCPSetThroughController`.
+- `dcp`: `TestSetAllowlist` (each Set method refused, nothing reaching the
+  responder's audit, the copy taken by `NewClient`, the transaction
+  brackets, Identify and Get), `TestSetAllowlistEmpty`,
+  `TestSetAllowlistRefusedFails`.
+- `rpc`: `TestServerGuardsHandler` (panic, `runtime.Goexit`, and a panic
+  after an effect, each answered with a FAULT on one activity and one
+  worker that then serve the next call), `TestServerHandlerErrorLogged`.
+- `internal/logx`: the ContextLogger, FieldLogger and printf paths, the
+  trace of the request's context reaching the handler, no formatting for a
+  discarded entry.
+- e2e on the virtual network: `TestControllerAllowlist` (a monitoring
+  controller whose refused write, re-parameterization and DCP Set never
+  reach the device, with the refusals logged under the caller's trace
+  identifier) and `TestRPCServerGuard`.
+
+---
+
 ## v0.26.0
 
 **Date:** 2026-11-29

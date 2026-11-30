@@ -159,7 +159,39 @@ device, the Set methods of a `dcp.Station` and `Policy.Audit` on the
 responder, and `OnState`, `OnAlarm` and `Metrics` on the controller run on a
 goroutine of their own while the library's goroutine waits for them: one
 that panics or calls `runtime.Goexit` is logged, the library goroutine goes
-on, and a callback that decides refuses.
+on, and a callback that decides refuses. The same guard runs the `Refused`
+callbacks of the allow-lists below, and every `rpc.Handler` of an
+`rpc.Server`: a handler of an application's own interface that panics or
+calls `runtime.Goexit` is answered with a FAULT (StatusFaultUnspec), which
+grants nothing, whatever it had built; the failure is logged and counted
+(`ServerStats.HandlerFailures`), the activity is answered and free for its
+next call, and the worker goes on. What the handler changed before it
+failed stays changed.
+
+### What a controller may send
+
+The requester side has an allow-list of the application's: a local, opt-in
+restriction of what the library sends, checked before anything is sent
+(policy 1.7, SEC-R02). It is not a decision about a peer and authenticates
+nobody; it keeps a component (a monitoring controller, an engineering tool)
+from sending what it should not, whatever its own code or its user asks.
+
+| | `controller.Allowlist` (`controller.Config.Allowed`, `controller.RecordClientOptions.Allowed`) | `dcp.SetAllowlist` (`dcp.ClientOptions.Allowed`) |
+|---|---|---|
+| Classes | `OpConnect` (IOCAR, device access AR), `OpRead`, `OpReadImplicit`, `OpWrite` (each item of a WriteMultiple), `OpPrmBegin`, `OpPrmEnd` (and PrmEnd plug), `OpOtherControl`; on the controller also `OpDCPSet` | each Set block |
+| Narrowed by | `ReadIndexes` and `WriteIndexes` (record index ranges); `DCPBlocks` | `Blocks` |
+| Not covered | Release (it ends a grant; refusing it would only keep the device's resources until its timeout); DCP Identify and Get; alarm acknowledgements, the answer to ApplicationReady and the cyclic outputs, which belong to an AR the Connect established; calls made directly on `Controller.RPC()` | Identify and Get, which read; the transaction brackets Control/Start and Control/Stop |
+| Refusal | `*controller.NotAllowedError` (`profinet.ErrNotAllowed`); nothing is sent, no `Metrics.OnRecord` | `*dcp.NotAllowedError` (`profinet.ErrNotAllowed`); one block outside it refuses the whole Set |
+| Reported | `Allowlist.Refused` (`controller.Refusal`) and the entry `controller: not allowed` | `SetAllowlist.Refused` (`dcp.SetRefusal`) and the entry `dcp: set not allowed` |
+| Default | nil: everything is sent, as before | nil: every Set |
+
+The controller checks the startup of a device in `AddDevice` (Connect, the
+parameter writes, PrmEnd, and the DCP Set of the IP suite with `AssignIP`)
+and every step of `Reparameterize` before it sends the first: a device it
+may not start is not added (`ErrInvalidConfig` and `ErrNotAllowed`), so its
+lifecycle never retries what it may not send, and a re-parameterization is
+never left after PrmBegin. Both allow-lists are copied when the controller,
+record client or requester is made.
 
 ### Changing devices
 

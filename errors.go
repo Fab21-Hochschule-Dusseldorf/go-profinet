@@ -61,4 +61,10 @@ var (
 
 	// ErrLinkDown reports that the Ethernet link of a port is down.
 	ErrLinkDown = errors.New("profinet: link down")
+
+	// ErrNotAllowed reports a request the application's own allow-list
+	// refused before anything was sent: controller.Allowlist for what a
+	// controller or record client sends, dcp.SetAllowlist for the Set
+	// blocks of a DCP requester. The peer saw nothing.
+	ErrNotAllowed = errors.New("profinet: not allowed by the local allow-list")
 )

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/otfabric/go-profinet"
+	"github.com/otfabric/go-profinet/internal/guard"
+	"github.com/otfabric/go-profinet/internal/logx"
 )
 
 // Request is a reassembled call a [Server] hands to its [Handler].
@@ -30,6 +32,15 @@ func (r *Request) Order() ByteOrder { return r.Header.Order() }
 // Handler serves the calls of one interface. A returned *Fault is sent as
 // a FAULT (or REJECT); any other error as a FAULT with
 // StatusFaultUnspec.
+//
+// The server runs each call of ServeRPC on a goroutine of its own and
+// waits for it. A call that panics or ends its goroutine
+// (runtime.Goexit) is answered with a FAULT with StatusFaultUnspec,
+// whatever it had built: it grants nothing. The failure is logged and
+// counted (ServerStats.HandlerFailures), the activity is answered and
+// free for its next call, the worker is released, and the server goes on.
+// What the handler changed before it failed stays changed: the server
+// cannot undo it.
 type Handler interface {
 	ServeRPC(ctx context.Context, req *Request) ([]byte, error)
 }
@@ -94,6 +105,9 @@ type serverActivity struct {
 // ServerStats are the counters of a [Server].
 type ServerStats struct {
 	Requests, Retransmits, Malformed, Rejected, Busy uint64
+	// HandlerFailures counts the calls whose handler panicked or ended
+	// its goroutine (runtime.Goexit); each was answered with a FAULT.
+	HandlerFailures uint64
 }
 
 // Server serves CL RPC calls on one UDP socket with at-most-once
@@ -113,7 +127,7 @@ type Server struct {
 
 	sem chan struct{}
 
-	requests, retransmits, malformed, rejected, busy atomic.Uint64
+	requests, retransmits, malformed, rejected, busy, failed atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -185,6 +199,8 @@ func (s *Server) Stats() ServerStats {
 		Malformed:   s.malformed.Load(),
 		Rejected:    s.rejected.Load(),
 		Busy:        s.busy.Load(),
+
+		HandlerFailures: s.failed.Load(),
 	}
 }
 
@@ -385,20 +401,29 @@ func (s *Server) request(addr net.Addr, h *Header, body []byte) {
 		defer func() { <-s.sem }()
 		ctx, cancel := context.WithTimeout(s.ctx, s.opts.HandlerTimeout)
 		defer cancel()
-		out, err := reg.handler.ServeRPC(ctx, req)
+		// The handler runs guarded: one that panics or calls
+		// runtime.Goexit would otherwise end the process, or end this
+		// worker before it answers and leave the activity executing for
+		// ever (its next call rejected as busy).
+		var out []byte
+		var err error
 		var pkts [][]byte
-		if err != nil {
+		if gerr := guard.Call(func() { out, err = reg.handler.ServeRPC(ctx, req) }); gerr != nil {
+			s.failed.Add(1)
+			logx.Log(ctx, s.log, logx.Warn, "rpc: handler failed", "opnum", h.OpNum, "source", addr, "error", gerr)
+			pkts = s.faultPackets(h, false, StatusFaultUnspec)
+		} else if err != nil {
 			if f, ok := errors.AsType[*Fault](err); ok {
 				pkts = s.faultPackets(h, f.Reject, f.Status)
 			} else {
-				s.log.Warnf("rpc: handler for opnum %d from %s: %v", h.OpNum, addr, err)
+				logx.Log(ctx, s.log, logx.Warn, "rpc: handler error", "opnum", h.OpNum, "source", addr, "error", err)
 				pkts = s.faultPackets(h, false, StatusFaultUnspec)
 			}
 		} else {
 			rh := s.responseHeader(h, TypeResponse)
 			var perr error
 			if pkts, perr = packets(rh, out, s.opts.MaxFragmentBody); perr != nil {
-				s.log.Warnf("rpc: response to opnum %d from %s: %v", h.OpNum, addr, perr)
+				logx.Log(ctx, s.log, logx.Warn, "rpc: response not sent", "opnum", h.OpNum, "source", addr, "error", perr)
 				pkts = s.faultPackets(h, false, StatusFaultUnspec)
 			}
 		}

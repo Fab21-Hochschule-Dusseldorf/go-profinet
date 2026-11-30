@@ -42,6 +42,13 @@ for hello := range c.Hellos(ctx, 16) { ... }
 Devices ignore other requesters for 3 s after a Get or Set (p-net does);
 go-profinet's retries outlast that.
 
+`ClientOptions.Allowed` (a `dcp.SetAllowlist`, since v0.27.0) restricts the
+Set blocks the requester sends: a Set with a block outside `Blocks` returns
+a `*dcp.NotAllowedError` (`profinet.ErrNotAllowed`) before anything is sent,
+and `Refused` receives a `dcp.SetRefusal`. The transaction brackets, Identify
+and Get are not restricted; nil restricts nothing. A controller sets it from
+`controller.Config.Allowed` (SECURITY.md, "What a controller may send").
+
 ## Responder
 
 `dcp.NewResponder(mux, station, opts)` answers for a `dcp.Station` (its
