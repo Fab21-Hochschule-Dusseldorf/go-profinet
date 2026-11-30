@@ -89,7 +89,7 @@ type ARInfo struct {
 	// after a release.
 	CloseReason pnio.AbortReason
 	// RejectDCPSet is RejectDCPsetRequests of the Connect's ARProperties
-	// (pnio.ARPropRejectDCPSet, part of PROFINET Security Class 1): from
+	// (pnio.ARPropRejectDCPSet, a PROFINET Security Class 1 capability): from
 	// the Connect until the AR ends, the device refuses every DCP Set
 	// block but Signal (dcp.SetGuard). Like every field the controller
 	// sends, it is a claim: DCP authenticates nobody, and anyone who can
@@ -892,7 +892,8 @@ type SNMPConfig struct {
 	// Rate limits the requests per second (snmp.Config.Rate); zero
 	// means snmp.DefaultRate, negative no limit.
 	Rate float64
-	// Adjustable serves the SNMP records of PROFINET Security Class 1 on
+	// Adjustable serves the SNMP records of PROFINET Security Class 1 (one
+	// capability of the class, not the class) on
 	// the interface submodule: CIMSNMPAdjust (pnio.IndexCIMSNMPAdjust),
 	// with which a controller disables the agent or replaces its
 	// communities, and CIMSNMPReal (pnio.IndexCIMSNMPReal), which reports

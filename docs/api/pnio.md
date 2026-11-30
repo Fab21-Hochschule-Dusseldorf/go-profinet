@@ -25,7 +25,7 @@ const (
 )
 ```
 
-The SNMP records of the Communication Interface Management (CIM), part of PROFINET Security Class 1. IEC 61158-6-10 and PI's Security Class 1 guideline were not read: the layout is the one Wireshark's PNIO dissector decodes (packet-dcerpc-pn-io.c, dissect\_CIMSNMPAdjust\_block and dissect\_CIMSNMPReal\_block, added "according to 2.43 pnio version" in Wireshark commit 12a711401d), and p-net encodes and decodes (rt-labs p-net 67301c5fc7, src/device/pf\_block\_reader.c pf\_get\_cim\_snmp\_adjust, src/device/pf\_block\_writer.c pf\_put\_snmp\_cim\_snmp\_adjust and pf\_put\_snmp\_cim\_snmp\_real). Both agree on the block types, the record indexes, the SNMPControl values and the fields.
+The SNMP records of the Communication Interface Management (CIM), one capability of PROFINET Security Class 1 (implementing them does not make a device Security Class 1). IEC 61158-6-10 and PI's Security Class 1 guideline were not read: the layout is the one Wireshark's PNIO dissector decodes (packet-dcerpc-pn-io.c, dissect\_CIMSNMPAdjust\_block and dissect\_CIMSNMPReal\_block, added "according to 2.43 pnio version" in Wireshark commit 12a711401d), and p-net encodes and decodes (rt-labs p-net 67301c5fc7, src/device/pf\_block\_reader.c pf\_get\_cim\_snmp\_adjust, src/device/pf\_block\_writer.c pf\_put\_snmp\_cim\_snmp\_adjust and pf\_put\_snmp\_cim\_snmp\_real). Both agree on the block types, the record indexes, the SNMPControl values and the fields.
 
 ```go
 const (
@@ -114,7 +114,7 @@ const (
 )
 ```
 
-ARProperties bits. ARPropRejectDCPSet is RejectDCPsetRequests (bit 27), part of PROFINET Security Class 1: the controller asks the device to refuse DCP Set requests while the AR exists. Bit and name are those Wireshark's PNIO dissector decodes (0x08000000, "Accepted" or "Rejected"); p-net reads the same bit (src/device/pf\_block\_reader.c).
+ARProperties bits. ARPropRejectDCPSet is RejectDCPsetRequests (bit 27), one capability of PROFINET Security Class 1: the controller asks the device to refuse DCP Set requests while the AR exists. Bit and name are those Wireshark's PNIO dissector decodes (0x08000000, "Accepted" or "Rejected"); p-net reads the same bit (src/device/pf\_block\_reader.c).
 
 ```go
 const (

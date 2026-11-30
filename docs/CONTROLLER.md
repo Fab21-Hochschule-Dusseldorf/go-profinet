@@ -111,8 +111,8 @@ refused. A `RecordClient` of the application's takes one with
 
 `DeviceConfig.RejectDCPSet` sets RejectDCPsetRequests in the AR's
 properties: a device that honours it (go-profinet's does) refuses DCP Set
-requests, of any tool, while the AR exists. It is part of PROFINET
-Security Class 1 and authenticates nothing
+requests, of any tool, while the AR exists. It is one capability of
+PROFINET Security Class 1, not the class, and authenticates nothing
 ([SECURITY.md](../SECURITY.md#profinet-security-classes)).
 
 ## Shared devices

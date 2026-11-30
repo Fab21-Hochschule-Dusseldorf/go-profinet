@@ -18,7 +18,9 @@ import (
 //
 //   - a write is validated as pnio.CIMSNMPAdjust.Validate says, stored
 //     (Config.Store) and applied; an empty name keeps the current one
-//     (p-net: "Zero length is allowed (means keep existing name)");
+//     (p-net: "Zero length is allowed (means keep existing name)"), an
+//     interoperability interpretation pending PI's normative text, for
+//     these two community names only;
 //   - a read of CIMSNMPAdjust returns the SNMPControl with both names
 //     empty ("community name lengths shall be 0 in read requests"), and
 //     no data before the first write;

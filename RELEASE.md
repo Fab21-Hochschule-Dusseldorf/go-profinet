@@ -26,6 +26,59 @@ section ending with a `---` line and no `---` line inside a section.
 
 ---
 
+## v0.28.1
+
+**Date:** 2026-12-01
+**Previous release:** v0.28.0
+
+## Summary
+
+A patch release for the Security Class 1 capabilities of v0.28.0: a DCP
+Start Transaction that the device refuses while RejectDCPsetRequests is in
+force no longer holds the device against other tools, and the
+documentation says what v0.28.0 is and is not. No API change.
+
+## Changes
+
+### Fixed
+
+- **dcp**: a Control/Start or Control/Stop block that the responder
+  refuses (while a `dcp.SetGuard` reports `RejectSets`, as a device does
+  under an AR that set RejectDCPsetRequests) has no effect. In v0.28.0 a
+  refused Start still opened a Set transaction of its requester for 3 s:
+  another tool's Signal, which RejectDCPsetRequests leaves allowed, was
+  answered "resource error", and so was every Set of another tool for up
+  to 3 s after the AR ended; a refused Stop closed the requester's
+  transaction. Now only a bracket answered without error opens or closes
+  a transaction.
+
+### Documentation
+
+- SECURITY.md, LIMITATIONS.md, README.md, INTEROPERABILITY.md,
+  docs/FEATURE-STATUS.md, docs/DCP.md, docs/DEVICE.md, docs/CONTROLLER.md,
+  docs/PI-MEMBERSHIP.md and the package comments: v0.28.0 implements two
+  **Security Class 1 capabilities** (RejectDCPsetRequests and the CIM
+  SNMP records), **not Security Class 1**; GSD signing, its third part, is
+  not implemented.
+- Two behaviours are marked as **interoperability interpretations taken
+  from p-net, pending PI's normative text** (the Security Class 1
+  guideline, PI order 7.312): an empty community name in CIMSNMPAdjust
+  keeps the name in force (for those two names only: a DCP Set of an empty
+  NameOfStation and ResetToFactory are unchanged), and the DCP Start/Stop
+  brackets are refused under RejectDCPsetRequests (DCP Set transaction
+  control only, not the controller's lifecycle, the AR or a safety stop).
+- Confirmed: the SNMP agent stays read-only; with read-write access it
+  accepts both communities, for reads only.
+
+### Tests
+
+- `dcp`: `TestSetGuardRefusedStartHoldsNothing` (after a refused Start,
+  another tool's Signal is answered and its Set applied as soon as the
+  guard lifts), `TestSetGuardRefusedStopEndsNothing` (a transaction opened
+  before the guard is not ended by a refused Stop). Both fail on v0.28.0.
+
+---
+
 ## v0.28.0
 
 **Date:** 2026-11-30
