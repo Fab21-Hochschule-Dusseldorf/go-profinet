@@ -731,6 +731,7 @@ func TestStartupVariants(t *testing.T) {
 	}{
 		{"advanced", nil, DeviceConfig{Advanced: true}, pnio.RTClass2},
 		{"RPC port", func(c *Config) { c.RPCPort = 34970 }, DeviceConfig{}, pnio.RTClass1},
+		{"reject DCP Set", nil, DeviceConfig{RejectDCPSet: true}, pnio.RTClass1},
 	}
 	for _, cs := range cases {
 		t.Run(cs.name, func(t *testing.T) {
@@ -750,7 +751,7 @@ func TestStartupVariants(t *testing.T) {
 			waitState(t, cd, StateRunning, 10*time.Second)
 			ars := dev.ARs()
 			lo, hi, _ := pnio.FrameIDRange(cs.cls)
-			if len(ars) != 1 || ars[0].InputFrameID < lo || ars[0].InputFrameID > hi || ars[0].OutputFrameID < lo || ars[0].OutputFrameID > hi {
+			if len(ars) != 1 || ars[0].InputFrameID < lo || ars[0].InputFrameID > hi || ars[0].OutputFrameID < lo || ars[0].OutputFrameID > hi || ars[0].RejectDCPSet != cs.dev.RejectDCPSet {
 				t.Fatalf("ARs %+v", ars)
 			}
 			_ = c.Close()

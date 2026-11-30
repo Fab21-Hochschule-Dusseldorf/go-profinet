@@ -248,6 +248,8 @@ func TestBlockTypeString(t *testing.T) {
 		BlockAppReadyRes:           "IOXControlRes(ApplicationReady)",
 		BlockReleaseRes:            "ReleaseBlockRes",
 		BlockPrmBeginRes:           "IODControlRes(PrmBegin)",
+		BlockCIMSNMPAdjust:         "CIMSNMPAdjust",
+		BlockCIMSNMPReal:           "CIMSNMPReal",
 		BlockMCRReq:                "Block(0x0106)",
 		BlockType(0xABCD):          "Block(0xABCD)",
 	} {

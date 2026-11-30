@@ -88,6 +88,13 @@ type ARInfo struct {
 	// CloseReason is set once the AR is closed: the abort reason, or 0
 	// after a release.
 	CloseReason pnio.AbortReason
+	// RejectDCPSet is RejectDCPsetRequests of the Connect's ARProperties
+	// (pnio.ARPropRejectDCPSet, part of PROFINET Security Class 1): from
+	// the Connect until the AR ends, the device refuses every DCP Set
+	// block but Signal (dcp.SetGuard). Like every field the controller
+	// sends, it is a claim: DCP authenticates nobody, and anyone who can
+	// connect can set it.
+	RejectDCPSet bool
 }
 ```
 
@@ -300,6 +307,9 @@ type Device struct {
 	// of the plugged submodules (model.APIs)
 
 	// mrpMu serializes MRP entity replacement and its stop.
+
+	// snmpAdj is the SNMP access a controller set with CIMSNMPAdjust
+	// (snmpadjust.go); nil is the configuration's. Guarded by mu.
 
 	// snmpStart is when the SNMP agent started (sysUpTime 0).
 
@@ -882,10 +892,25 @@ type SNMPConfig struct {
 	// Rate limits the requests per second (snmp.Config.Rate); zero
 	// means snmp.DefaultRate, negative no limit.
 	Rate float64
+	// Adjustable serves the SNMP records of PROFINET Security Class 1 on
+	// the interface submodule: CIMSNMPAdjust (pnio.IndexCIMSNMPAdjust),
+	// with which a controller disables the agent or replaces its
+	// communities, and CIMSNMPReal (pnio.IndexCIMSNMPReal), which reports
+	// the access in force. The access a controller sets is kept in
+	// Config.Store and replaces Community until a ResetToFactory of the
+	// communication parameters. The agent stays read-only: with
+	// "read-write" access it accepts both communities and answers every
+	// SetRequest as read-only. A write comes from the AR that owns the
+	// interface submodule, or from an IOSAR; Config.Authorize decides it
+	// like every record. The layout and the behaviour follow Wireshark and
+	// p-net (snmpadjust.go); PI's Security Class 1 guideline was not
+	// read. false, the default, leaves both records to the Handler, as
+	// before.
+	Adjustable bool
 }
 ```
 
-SNMPConfig turns on the device's read-only SNMPv1/v2c agent (package snmp): the system, interfaces and snmp groups of MIB-II and the LLDP-MIB, the network management objects that PI's conformance class B asks for. The community string travels in clear text and is the only access control.
+SNMPConfig turns on the device's read-only SNMPv1/v2c agent (package snmp): the system, interfaces and snmp groups of MIB-II and the LLDP-MIB, the network management objects that PI's conformance class B asks for. The community string travels in clear text and is the only access control, also when a controller set it with CIMSNMPAdjust.
 
 ### type SRConfig
 

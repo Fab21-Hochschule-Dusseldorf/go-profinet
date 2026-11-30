@@ -21,9 +21,9 @@ with the official artefact) · **Unaffected**.
 | GSDML semantic rules | the GSDML specification and PI's GSD Editor (checker) | the rules beyond the schema (for example "PNIO_Version ≥ V2.31 requires LLDP_NoD_Supported") are not checked; generated files have not been run through PI's checker | **Missing** | generated files and the synthetic fixtures (gsdml/testdata/fixtures) are parsed by profinet-py and connect; no engineering tool (CODESYS, TIA Portal) has imported them yet ([research/GSDML-TOOLS.md](research/GSDML-TOOLS.md)) |
 | GSDML file generation for products | the GSDML specification | `gsdml.FromModel` writes what our catalog knows; a product shipping a go-profinet-generated GSDML should have it checked with PI's GSD Editor | **Degraded** | |
 | GSDX container | GSDX Container Specification (PI order 2.752) | PI's part layout and rules are not applied; signatures are not verified; no `.gsdx` is produced | **Degraded** | `gsdml/gsdx` inspects the public OPC layer (ISO/IEC 29500-2): parts, content types, relationships, signature metadata, GSDML parts; round trips are lossless |
-| GSDML signing, Security Class 1 | GSDX specification, PI signing service | no signed GSDML; no Security Class 1 | **Missing** | |
+| GSDML signing, Security Class 1 | GSDX specification, PI signing service, PI's Security Class 1 guideline | no signed GSDML, so no Security Class 1; its other two parts were implemented from public evidence (Wireshark's dissector, p-net's source) without the guideline: RejectDCPsetRequests and the CIMSNMPAdjust/CIMSNMPReal records (v0.28.0) | **Missing** (the class, GSD signing) · **Degraded** (the two parts) | see [SECURITY.md](../SECURITY.md#profinet-security-classes) |
 | MRCD | MRCD specification (PI order 2.772) | conformance declarations cannot be read or produced | **Missing** | |
-| PROFINET Security (Security Classes 2/3) | PROFINET Security specifications | no authenticated or encrypted PROFINET | **Missing** | see [SECURITY.md](../SECURITY.md) |
+| PROFINET Security (Security Classes 2/3) | PROFINET Security specifications | no authenticated or encrypted PROFINET; Wireshark decodes the framing (security blocks, checksums), but key establishment, key derivation and what the checksum covers are in no public source found | **Missing** | see [SECURITY.md](../SECURITY.md#profinet-security-classes) |
 | Protocol details | the PROFINET IO specification documents of PI | where the public standard is silent, go-profinet follows what p-net, pnio-rs and profinet-py agree on; rare edge cases may still differ from the specification (examples found so far: alarm sequence start, RPC activity per AR, DCP AllSelector) | **Degraded** | interop matrix (profinet-interop v0.3.0): 193 checks pass, 0 fail ([INTEROPERABILITY.md](../INTEROPERABILITY.md)) |
 | Conformance testing | the PI test specifications, the ART tester, certification test bundles | no conformance test has been run; nothing is certified | **Missing** | e2e, chaos, fuzz and interop tests ([TESTING.md](TESTING.md)) |
 | Certification | PI certification at an accredited test lab | go-profinet and products built with it cannot be certified as they stand | **Missing** | |
@@ -39,7 +39,9 @@ with the official artefact) · **Unaffected**.
    package and its sha256 in the manifest of the private repository.
 2. **Validate against the official XSDs** in CI, and run generated files
    through PI's GSD Editor.
-3. **Implement GSDX** (read, write, verify) and **MRCD** from their
+3. **Implement GSDX** (read, write, verify), GSD signing and **MRCD** from
+   their specifications, and check the Security Class 1 parts against PI's
+   guideline; Security Classes 2 and 3 need the PROFINET Security
    specifications.
 4. **Check the protocol behaviour** against the PI specifications where we
    followed the reference stacks.

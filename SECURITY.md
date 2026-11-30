@@ -23,8 +23,8 @@ issues within 7 days.
 
 ### PROFINET has no security of its own
 
-PROFINET IO without the security classes (which go-profinet does not
-implement) has no authentication, integrity protection or encryption.
+PROFINET IO without the security classes 2 and 3 (which go-profinet does
+not implement) has no authentication, integrity protection or encryption.
 Anyone with Layer 2 access to a device can rename it, readdress it, reset it,
 write its records and take control of its outputs; anyone on the path can
 read and alter the cyclic data. go-profinet does not change that.
@@ -33,6 +33,33 @@ read and alter the cyclic data. go-profinet does not change that.
   the Internet with the zones and conduits of IEC 62443.
 - Treat every host that runs go-profinet with raw Ethernet access as part of
   the control network.
+
+### PROFINET security classes
+
+PI defines three security classes (PI white paper "PROFINET Protocol
+Security", V1.05, 2019): class 1 "robustness" (SNMP default communities can
+be changed, DCP can be set to read-only, GSD files are signed), class 2
+integrity and authenticity of the communication with cryptography, class 3
+confidentiality as well. Their normative definitions (PI's Security Class 1
+guideline, the PROFINET security specifications, the GSDX specification)
+are for PI members and were not read. go-profinet **does not implement any
+security class** and claims none. It implements two parts of class 1 from
+public, independent evidence (Wireshark's PNIO dissector and the p-net
+stack), each opt-in or requested by the controller:
+
+| Part of class 1 | go-profinet | Not covered |
+|---|---|---|
+| DCP read-only while an AR runs: RejectDCPsetRequests, bit 27 of ARProperties (`pnio.ARPropRejectDCPSet`) | the device refuses every DCP Set block but Signal while an AR whose Connect set the bit exists (`dcp.SetGuard`, `device.ARInfo.RejectDCPSet`, audited as `dcp.AuditRejectedByAR`); the controller sets the bit with `controller.DeviceConfig.RejectDCPSet` | whatever PI's guideline adds beyond p-net's behaviour; the bit is a claim of whoever sends the Connect |
+| SNMP access set by the controller: the records CIMSNMPAdjust (0x8200) and CIMSNMPReal (0x8201) | `device.SNMPConfig.Adjustable`: a controller disables the agent or replaces its communities, kept in `Config.Store`, reset by ResetToFactory; `pnio.CIMSNMPAdjust`, `pnio.CIMSNMPReal` | SNMP writes (the agent stays read-only), SNMPv3; a community still travels in clear text |
+| Signed GSD files (GSDX) | — | the GSDX rules and PI's signing service are members-only: `gsdml/gsdx` reads signature metadata and verifies nothing |
+| SNMP disabled by default, or any other default class 1 asks for | — | the defaults are the application's (`device.Config.SNMP` is nil unless set) |
+
+Neither part authenticates anybody: a Connect that sets RejectDCPsetRequests
+and a write of CIMSNMPAdjust come from whoever can reach the device. They
+reduce what an accident or a careless tool can change while a controller
+runs; they are not protection against an attacker on the network. Classes 2
+and 3 need specifications go-profinet does not have (see
+[docs/PI-MEMBERSHIP.md](docs/PI-MEMBERSHIP.md)).
 
 ### Privileges
 
@@ -144,7 +171,7 @@ context ends at once, and an allow after that refuses. A decision may call
 `Device.AbortAR` and the methods that read the device's state; it must not
 call `Close`.
 
-**Identities.** PROFINET without a security class authenticates nobody.
+**Identities.** PROFINET without security class 2 or 3 authenticates nobody.
 `Request.Source` is a network address as the IP stack reports it; the AR
 UUID, session key, initiator MAC address, initiator object and station name
 of a Connect, and the source MAC address of a DCP request, are claimed by

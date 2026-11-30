@@ -113,6 +113,9 @@ OIDs of MIB-II (RFC 1213 section 6, SNMPv2-MIB of RFC 3418, IF-MIB of RFC 2863).
 ```go
 type Agent struct {
 
+	// communities are the digests of the communities accepted; none
+	// drops every request.
+
 	// lim guards the token bucket.
 
 }
@@ -159,6 +162,14 @@ func (a *Agent) Serve(ctx context.Context) error
 ```
 
 Serve answers requests until ctx is done or the agent is closed; it returns nil after Close, ctx.Err() when ctx is done, and the error of the socket otherwise. Only one Serve runs at a time.
+
+#### func (Agent) SetCommunities
+
+```go
+func (a *Agent) SetCommunities(communities ...string) error
+```
+
+SetCommunities replaces the communities the agent accepts, Config's included, for the requests it reads from then on. Each grants the same access: the agent has no writable object, so it answers a SetRequest with any of them as read-only. With none the agent drops every request unread (Stats.Disabled) until communities are set again; its socket stays open. An empty community is refused with an error matching profinet.ErrInvalidConfig, and nothing changes.
 
 #### func (Agent) Stats
 
@@ -595,6 +606,10 @@ type Stats struct {
 	UnsupportedPDUs uint64
 	// RateLimited counts datagrams dropped by the rate limit.
 	RateLimited uint64
+	// Disabled counts datagrams dropped unread while the agent accepts
+	// no community ([Agent.SetCommunities] with none); they count in no
+	// other counter.
+	Disabled uint64
 }
 ```
 

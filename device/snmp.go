@@ -17,7 +17,7 @@ import (
 // snmp): the system, interfaces and snmp groups of MIB-II and the
 // LLDP-MIB, the network management objects that PI's conformance class B
 // asks for. The community string travels in clear text and is the only
-// access control.
+// access control, also when a controller set it with CIMSNMPAdjust.
 type SNMPConfig struct {
 	// Community is the read community; required.
 	Community string
@@ -33,6 +33,21 @@ type SNMPConfig struct {
 	// Rate limits the requests per second (snmp.Config.Rate); zero
 	// means snmp.DefaultRate, negative no limit.
 	Rate float64
+	// Adjustable serves the SNMP records of PROFINET Security Class 1 on
+	// the interface submodule: CIMSNMPAdjust (pnio.IndexCIMSNMPAdjust),
+	// with which a controller disables the agent or replaces its
+	// communities, and CIMSNMPReal (pnio.IndexCIMSNMPReal), which reports
+	// the access in force. The access a controller sets is kept in
+	// Config.Store and replaces Community until a ResetToFactory of the
+	// communication parameters. The agent stays read-only: with
+	// "read-write" access it accepts both communities and answers every
+	// SetRequest as read-only. A write comes from the AR that owns the
+	// interface submodule, or from an IOSAR; Config.Authorize decides it
+	// like every record. The layout and the behaviour follow Wireshark and
+	// p-net (snmpadjust.go); PI's Security Class 1 guideline was not
+	// read. false, the default, leaves both records to the Handler, as
+	// before.
+	Adjustable bool
 }
 
 // ifSpeed is the speed the device reports for its port: 100 Mbit/s, as
@@ -59,7 +74,11 @@ func (d *Device) startSNMP() error {
 		_ = conn.Close()
 		return err
 	}
+	d.mu.Lock()
 	d.snmpA = a
+	// The access a controller stored replaces the configuration's.
+	d.applySNMPLocked()
+	d.mu.Unlock()
 	descr := c.Description
 	if descr == "" {
 		descr = d.model.Identity.TypeOfStation

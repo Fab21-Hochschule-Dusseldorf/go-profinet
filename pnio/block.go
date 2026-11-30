@@ -137,6 +137,10 @@ func (t BlockType) String() string {
 		return "AdjustPreambleLength"
 	case BlockPDInterfaceAdjust:
 		return "PDInterfaceAdjust"
+	case BlockCIMSNMPAdjust:
+		return "CIMSNMPAdjust"
+	case BlockCIMSNMPReal:
+		return "CIMSNMPReal"
 	case BlockPDInterfaceMrpDataAdjust:
 		return "PDInterfaceMrpDataAdjust"
 	case BlockPDInterfaceMrpDataReal:

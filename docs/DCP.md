@@ -92,6 +92,15 @@ rate-limited episode; the responder logs the same events at Info level,
 with fields when the logger is a `profinet.FieldLogger`. None of this
 authenticates a requester: a source address can be forged.
 
+A station that implements `SetGuard` refuses Sets while `RejectSets`
+reports true: every Set block but Control/Signal (Start and Stop
+included) is answered with BlockError 5 and audited as `AuditRejectedByAR`
+before `Authorize` and the station see it; `ReadOnly` is checked first.
+`device.Device` reports true while an AR whose controller set
+RejectDCPsetRequests (ARProperties bit 27, part of PROFINET Security
+Class 1) is not closed, as p-net does. It is a controller's claim, not an
+authentication either ([SECURITY.md](../SECURITY.md#profinet-security-classes)).
+
 ## Hello
 
 A device can announce itself with a DCP Hello request (FrameID 0xFEFC,

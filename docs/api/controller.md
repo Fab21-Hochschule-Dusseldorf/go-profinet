@@ -468,6 +468,15 @@ type DeviceConfig struct {
 	// Advanced selects the advanced startup mode with RTClass 2;
 	// otherwise the legacy startup with RTClass 1 is used.
 	Advanced bool
+	// RejectDCPSet sets RejectDCPsetRequests in the ARProperties of the
+	// Connect (pnio.ARPropRejectDCPSet, part of PROFINET Security Class
+	// 1): a device that supports it refuses DCP Set requests (name, IP,
+	// reset; not Signal) while the AR exists. A device that does not
+	// support it ignores the bit, and the controller cannot tell: check
+	// the device's documentation. It is a request, not a protection: a DCP
+	// Set from anyone else, the controller's own included, is refused for
+	// as long as the AR exists, and nothing authenticates the Connect.
+	RejectDCPSet bool
 	// RTClass states the RT class of the IOCRs; zero means the class of
 	// the startup mode (RTClass2 with Advanced, RTClass1 without).
 	// AddDevice refuses any other class with profinet.ErrUnsupported:

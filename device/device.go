@@ -203,6 +203,9 @@ type Device struct {
 	rpcSrv *rpc.Server
 	rpcCli *rpc.Client
 	snmpA  *snmp.Agent
+	// snmpAdj is the SNMP access a controller set with CIMSNMPAdjust
+	// (snmpadjust.go); nil is the configuration's. Guarded by mu.
+	snmpAdj *storedSNMP
 	// snmpStart is when the SNMP agent started (sysUpTime 0).
 	snmpStart time.Time
 	// The persistent state (persist.go): storeMu serializes the saves,
@@ -679,6 +682,20 @@ func (s station) Identity() dcp.Identity {
 	return id
 }
 
+// RejectSets implements dcp.SetGuard: the device refuses DCP Set
+// requests while an AR whose controller set RejectDCPsetRequests exists.
+func (s station) RejectSets() bool {
+	d := s.d
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, a := range d.ars {
+		if a.rejectDCPSet && a.currentState() != ARStateClosed {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *Device) hasIOAR() bool {
 	for _, a := range d.ars {
 		if a.typ != pnio.ARTypeIOSAR && a.currentState() != ARStateClosed {
@@ -791,6 +808,13 @@ func (s station) ResetToFactory(mode uint16) dcp.BlockError {
 		}
 	}); err != nil {
 		return dcp.BlockErrorResource
+	}
+	if resetComm && d.snmpAdjustable() {
+		// The SNMP access a controller set is a communication parameter
+		// (p-net resets it with them).
+		if err := d.resetSNMP(); err != nil {
+			return dcp.BlockErrorResource
+		}
 	}
 	d.mu.Lock()
 	if resetApp {

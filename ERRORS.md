@@ -117,6 +117,18 @@ a slot or subslot it does not have with "invalid slot/subslot"
 (index below 0xC000) or that no submodule of the device has (the other
 indices) with "invalid area/API" (`pnio.RWInvalidArea`).
 
+The CIM SNMP records (`device.SNMPConfig.Adjustable`, v0.28.0): on another
+submodule than the interface, "invalid index" (`pnio.RWInvalidIndex`); a
+write of CIMSNMPReal, "access denied" (`pnio.RWAccessDenied`); a
+CIMSNMPAdjust that does not decode or that `pnio.CIMSNMPAdjust.Validate`
+refuses (`ErrInvalidConfig`: an unknown SNMPControl, a name where the
+control has none, a name of more than 240 octets or other characters than
+letters, digits, `.` and `-`, or one that starts or ends with `.` or
+`-`), "invalid parameter"
+(`pnio.RWInvalidParameter`); a `Config.Store` that fails, "write error"
+(`pnio.RWWriteError`), and the access is unchanged. A DCP ResetToFactory
+whose SNMP access cannot be stored is answered with "resource error".
+
 ## Network input
 
 Malformed frames and datagrams never return an error to the application and
