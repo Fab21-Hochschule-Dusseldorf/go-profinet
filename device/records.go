@@ -78,6 +78,9 @@ func (d *Device) readRecordData(ctx context.Context, a *ar, q pnio.ReadReq) ([]b
 	if b, ok, err := d.readMRP(q); ok {
 		return b, err
 	}
+	if b, ok, err := d.readSNMPRecord(q); ok {
+		return b, err
+	}
 	switch q.Index {
 	case pnio.IndexIM0, pnio.IndexIM1, pnio.IndexIM2, pnio.IndexIM3, pnio.IndexIM4:
 		if !isDAP(q.Slot, q.Subslot) {
@@ -250,6 +253,9 @@ func (d *Device) writeRecordData(ctx context.Context, a *ar, q pnio.WriteReq, da
 		return err
 	}
 	if handled, err := d.writeMRP(q, data); handled {
+		return err
+	}
+	if handled, err := d.writeSNMPRecord(q, data); handled {
 		return err
 	}
 	if !q.Index.IsSubmoduleRecordIndex() {

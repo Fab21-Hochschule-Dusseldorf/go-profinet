@@ -14,6 +14,21 @@ Every block is a typed structure with an Append method and a decode function. Bl
 
 ```go
 const (
+	BlockCIMSNMPAdjust BlockType = 0x0300
+	BlockCIMSNMPReal   BlockType = 0x0302
+
+	// IndexCIMSNMPAdjust is the record a controller writes to change the
+	// SNMP access of a device; IndexCIMSNMPReal the record that reports
+	// it. p-net serves both on the interface submodule of the DAP.
+	IndexCIMSNMPAdjust Index = 0x8200
+	IndexCIMSNMPReal   Index = 0x8201
+)
+```
+
+The SNMP records of the Communication Interface Management (CIM), part of PROFINET Security Class 1. IEC 61158-6-10 and PI's Security Class 1 guideline were not read: the layout is the one Wireshark's PNIO dissector decodes (packet-dcerpc-pn-io.c, dissect\_CIMSNMPAdjust\_block and dissect\_CIMSNMPReal\_block, added "according to 2.43 pnio version" in Wireshark commit 12a711401d), and p-net encodes and decodes (rt-labs p-net 67301c5fc7, src/device/pf\_block\_reader.c pf\_get\_cim\_snmp\_adjust, src/device/pf\_block\_writer.c pf\_put\_snmp\_cim\_snmp\_adjust and pf\_put\_snmp\_cim\_snmp\_real). Both agree on the block types, the record indexes, the SNMPControl values and the fields.
+
+```go
+const (
 	USIChannelDiagnosis    uint16 = 0x8000
 	USIMultiple            uint16 = 0x8001
 	USIExtChannelDiagnosis uint16 = 0x8002
@@ -92,13 +107,14 @@ const (
 	ARPropSupervisorTakeover  uint32 = 0x00000008
 	ARPropPrmServerCMInit     uint32 = 0x00000010 // parameterization by the CM initiator
 	ARPropDeviceAccess        uint32 = 0x00000100
+	ARPropRejectDCPSet        uint32 = 0x08000000 // RejectDCPsetRequests
 	ARPropCombinedObjectCont  uint32 = 0x20000000
 	ARPropStartupAdvanced     uint32 = 0x40000000
 	ARPropPullModuleAlarmAllo uint32 = 0x80000000
 )
 ```
 
-ARProperties bits.
+ARProperties bits. ARPropRejectDCPSet is RejectDCPsetRequests (bit 27), part of PROFINET Security Class 1: the controller asks the device to refuse DCP Set requests while the AR exists. Bit and name are those Wireshark's PNIO dissector decodes (0x08000000, "Accepted" or "Rejected"); p-net reads the same bit (src/device/pf\_block\_reader.c).
 
 ```go
 const (
@@ -412,6 +428,12 @@ const LTIP = 0x0800
 ```
 
 LTIP is the LT of the IOCRs of RT\_CLASS\_UDP and of an AlarmCR of RTA\_CLASS\_UDP: the EtherType of IPv4 instead of LT. p-net requires it for RT\_CLASS\_UDP and profinet-py builds it for alarms over UDP (observed in implementations, docs/research/EVIDENCE-AR-SR-MCR-UDP.md, D).
+
+```go
+const MaxCommunityLen = 240
+```
+
+MaxCommunityLen is the longest community name CIMSNMPAdjust.Validate accepts (p-net's pf\_snmp\_validate\_community\_name: "Total length is 0 to 240 octets").
 
 ```go
 const MaxOctetStringSValues = 21845
@@ -1190,6 +1212,71 @@ Block types of the PDev records.
 ```go
 func (t BlockType) String() string
 ```
+
+### type CIMSNMPAdjust
+
+```go
+type CIMSNMPAdjust struct {
+	Control SNMPControl
+	// ReadOnlyCommunity and ReadWriteCommunity are the community names,
+	// each at most 255 octets on the wire.
+	ReadOnlyCommunity, ReadWriteCommunity string
+}
+```
+
+CIMSNMPAdjust is the CIMSNMPAdjust block (record 0x8200): the SNMP access a device is to grant and the community names of it.
+
+In a read response p-net sends both names empty: a device does not disclose its community names.
+
+#### func DecodeCIMSNMPAdjust
+
+```go
+func DecodeCIMSNMPAdjust(blk RawBlock) (CIMSNMPAdjust, error)
+```
+
+DecodeCIMSNMPAdjust decodes a CIMSNMPAdjust block. Zero octets of padding may follow the names, as many as the block length leaves (Wireshark skips them; p-net ignores them and sends four).
+
+#### func (CIMSNMPAdjust) Append
+
+```go
+func (c *CIMSNMPAdjust) Append(b []byte) []byte
+```
+
+Append appends the block: SNMPControl, the two names each preceded by its length octet, and zero padding to four octets from the start of the block, as this package pads its other blocks. (p-net appends four zero octets whatever the names' lengths; Wireshark skips whatever padding the block length leaves.) It panics when a name is longer than 255 octets, which its length octet cannot express.
+
+#### func (CIMSNMPAdjust) Validate
+
+```go
+func (c CIMSNMPAdjust) Validate() error
+```
+
+Validate checks c as p-net checks a write of CIMSNMPAdjust (pf\_snmp\_validate\_config and pf\_snmp\_validate\_community\_name in src/common/pf\_snmp.c of p-net 67301c5fc7): a known SNMPControl; for SNMPDisabled both names empty; for SNMPReadOnly an empty read-write name; each name at most MaxCommunityLen octets of letters, digits, '.' and '-', neither starting nor ending with '.' or '-'. An empty name is valid: p-net documents it as "keep existing name". It returns an error matching profinet.ErrInvalidConfig.
+
+### type CIMSNMPReal
+
+```go
+type CIMSNMPReal struct {
+	Control SNMPControl
+}
+```
+
+CIMSNMPReal is the CIMSNMPReal block (record 0x8201): the SNMP access a device grants now.
+
+#### func DecodeCIMSNMPReal
+
+```go
+func DecodeCIMSNMPReal(blk RawBlock) (CIMSNMPReal, error)
+```
+
+DecodeCIMSNMPReal decodes a CIMSNMPReal block; zero octets of padding may follow.
+
+#### func (CIMSNMPReal) Append
+
+```go
+func (c *CIMSNMPReal) Append(b []byte) []byte
+```
+
+Append appends the block (SNMPControl only, no padding, as p-net writes it and Wireshark reads it).
 
 ### type CheckPeer
 
@@ -2526,6 +2613,30 @@ func (q *ReadRes) Append(b []byte) []byte
 ```
 
 Append appends the block.
+
+### type SNMPControl
+
+```go
+type SNMPControl uint16
+```
+
+SNMPControl is the SNMP access a device grants (CIMSNMPAdjust, CIMSNMPReal).
+
+```go
+const (
+	SNMPDisabled  SNMPControl = 0
+	SNMPReadOnly  SNMPControl = 1
+	SNMPReadWrite SNMPControl = 2
+)
+```
+
+SNMPControl values (Wireshark's pn\_io\_snmp\_control; p-net's pnal\_snmp\_control\_mode\_t). 3 and above are reserved.
+
+#### func (SNMPControl) String
+
+```go
+func (c SNMPControl) String() string
+```
 
 ### type SRInfoBlock
 

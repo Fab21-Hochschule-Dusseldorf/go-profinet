@@ -119,23 +119,30 @@ type Stats struct {
 	UnsupportedPDUs uint64
 	// RateLimited counts datagrams dropped by the rate limit.
 	RateLimited uint64
+	// Disabled counts datagrams dropped unread while the agent accepts
+	// no community ([Agent.SetCommunities] with none); they count in no
+	// other counter.
+	Disabled uint64
 }
 
 type counters struct {
 	inPkts, outPkts, inBadVersions, inBadCommunityNames, inASNParseErrs                  atomic.Uint64
 	inGetRequests, inGetNexts, inGetBulks, inSetRequests                                 atomic.Uint64
 	outTooBigs, outNoSuchNames, outGetResponses, silentDrops, unsupportedPDUs, rateLimit atomic.Uint64
+	disabled                                                                             atomic.Uint64
 }
 
 // Agent is a read-only SNMPv1/v2c agent. Its methods are safe for
 // concurrent use.
 type Agent struct {
-	conn      net.PacketConn
-	owned     bool
-	cfg       Config
-	community [sha256.Size]byte
-	log       profinet.Logger
-	c         counters
+	conn  net.PacketConn
+	owned bool
+	cfg   Config
+	// communities are the digests of the communities accepted; none
+	// drops every request.
+	communities atomic.Pointer[[][sha256.Size]byte]
+	log         profinet.Logger
+	c           counters
 
 	// lim guards the token bucket.
 	lim    sync.Mutex
@@ -170,11 +177,42 @@ func NewAgent(conn net.PacketConn, owned bool, cfg Config) (*Agent, error) {
 	if cfg.Burst <= 0 {
 		cfg.Burst = DefaultBurst
 	}
-	a := &Agent{conn: conn, owned: owned, cfg: cfg, log: cfg.Logger, community: sha256.Sum256([]byte(cfg.Community)), tokens: float64(cfg.Burst)}
+	a := &Agent{conn: conn, owned: owned, cfg: cfg, log: cfg.Logger, tokens: float64(cfg.Burst)}
+	_ = a.SetCommunities(cfg.Community)
 	if a.log == nil {
 		a.log = profinet.NopLogger()
 	}
 	return a, nil
+}
+
+// SetCommunities replaces the communities the agent accepts, Config's
+// included, for the requests it reads from then on. Each grants the same
+// access: the agent has no writable object, so it answers a SetRequest
+// with any of them as read-only. With none the agent drops every request
+// unread (Stats.Disabled) until communities are set again; its socket
+// stays open. An empty community is refused with an error matching
+// profinet.ErrInvalidConfig, and nothing changes.
+func (a *Agent) SetCommunities(communities ...string) error {
+	digests := make([][sha256.Size]byte, 0, len(communities))
+	for _, c := range communities {
+		if c == "" {
+			return fmt.Errorf("snmp: %w: an empty community", profinet.ErrInvalidConfig)
+		}
+		digests = append(digests, sha256.Sum256([]byte(c)))
+	}
+	a.communities.Store(&digests)
+	return nil
+}
+
+// accepts reports, in constant time over the accepted communities,
+// whether a request with community c is accepted.
+func accepts(digests [][sha256.Size]byte, c []byte) bool {
+	got := sha256.Sum256(c)
+	ok := 0
+	for _, d := range digests {
+		ok |= subtle.ConstantTimeCompare(got[:], d[:])
+	}
+	return ok == 1
 }
 
 // LocalAddr returns the address of the agent's socket.
@@ -189,7 +227,7 @@ func (a *Agent) Stats() Stats {
 		InGetRequests: c.inGetRequests.Load(), InGetNexts: c.inGetNexts.Load(), InGetBulks: c.inGetBulks.Load(),
 		InSetRequests: c.inSetRequests.Load(), OutTooBigs: c.outTooBigs.Load(), OutNoSuchNames: c.outNoSuchNames.Load(),
 		OutGetResponses: c.outGetResponses.Load(), SilentDrops: c.silentDrops.Load(), UnsupportedPDUs: c.unsupportedPDUs.Load(),
-		RateLimited: c.rateLimit.Load(),
+		RateLimited: c.rateLimit.Load(), Disabled: c.disabled.Load(),
 	}
 }
 
@@ -312,6 +350,11 @@ func (a *Agent) allow(now time.Time) bool {
 // datagram; it is exported for transports that are not a
 // net.PacketConn. It does not apply the rate limit.
 func (a *Agent) Handle(b []byte) []byte {
+	digests := *a.communities.Load()
+	if len(digests) == 0 {
+		a.c.disabled.Add(1)
+		return nil
+	}
 	a.c.inPkts.Add(1)
 	m, err := Decode(b)
 	if err != nil {
@@ -325,8 +368,7 @@ func (a *Agent) Handle(b []byte) []byte {
 		a.log.Debugf("snmp: drop: %v", err)
 		return nil
 	}
-	got := sha256.Sum256(m.Community)
-	if subtle.ConstantTimeCompare(got[:], a.community[:]) != 1 {
+	if !accepts(digests, m.Community) {
 		// A message that fails authentication is discarded (RFC 1157
 		// section 4.1, step 3); no authenticationFailure trap is sent.
 		a.c.inBadCommunityNames.Add(1)

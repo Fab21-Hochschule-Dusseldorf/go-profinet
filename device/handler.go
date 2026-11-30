@@ -214,4 +214,11 @@ type ARInfo struct {
 	// CloseReason is set once the AR is closed: the abort reason, or 0
 	// after a release.
 	CloseReason pnio.AbortReason
+	// RejectDCPSet is RejectDCPsetRequests of the Connect's ARProperties
+	// (pnio.ARPropRejectDCPSet, part of PROFINET Security Class 1): from
+	// the Connect until the AR ends, the device refuses every DCP Set
+	// block but Signal (dcp.SetGuard). Like every field the controller
+	// sends, it is a claim: DCP authenticates nobody, and anyone who can
+	// connect can set it.
+	RejectDCPSet bool
 }

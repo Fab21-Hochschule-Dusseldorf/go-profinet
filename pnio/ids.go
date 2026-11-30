@@ -104,12 +104,17 @@ func (t ARType) String() string {
 	}
 }
 
-// ARProperties bits.
+// ARProperties bits. ARPropRejectDCPSet is RejectDCPsetRequests (bit
+// 27), part of PROFINET Security Class 1: the controller asks the device
+// to refuse DCP Set requests while the AR exists. Bit and name are those
+// Wireshark's PNIO dissector decodes (0x08000000, "Accepted" or
+// "Rejected"); p-net reads the same bit (src/device/pf_block_reader.c).
 const (
 	ARPropStateActive         uint32 = 0x00000001
 	ARPropSupervisorTakeover  uint32 = 0x00000008
 	ARPropPrmServerCMInit     uint32 = 0x00000010 // parameterization by the CM initiator
 	ARPropDeviceAccess        uint32 = 0x00000100
+	ARPropRejectDCPSet        uint32 = 0x08000000 // RejectDCPsetRequests
 	ARPropCombinedObjectCont  uint32 = 0x20000000
 	ARPropStartupAdvanced     uint32 = 0x40000000
 	ARPropPullModuleAlarmAllo uint32 = 0x80000000

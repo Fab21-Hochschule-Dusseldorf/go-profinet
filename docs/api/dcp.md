@@ -244,6 +244,10 @@ const (
 	AuditUnsupported
 	// AuditDenied: the Set block was refused by Policy.Authorize.
 	AuditDenied
+	// AuditRejectedByAR: the Set block was refused because the station
+	// rejects Set requests now ([SetGuard]): on an IO-Device, an AR whose
+	// controller set RejectDCPsetRequests exists.
+	AuditRejectedByAR
 )
 ```
 
@@ -1310,6 +1314,20 @@ func (e *SetError) Is(target error) bool
 ```
 
 Is makes a SetError match profinet.ErrRejected, and profinet.ErrUnsupported for the codes that report an unsupported option.
+
+### type SetGuard
+
+```go
+type SetGuard interface {
+	// RejectSets reports whether Set requests are refused now. It is
+	// called on the responder's goroutine, once per Set request.
+	RejectSets() bool
+}
+```
+
+SetGuard is implemented by a [Station](#type-station) that refuses DCP Set requests as a whole at times. An IO-Device does while an AR exists whose controller set RejectDCPsetRequests in its ARProperties (pnio.ARPropRejectDCPSet, part of PROFINET Security Class 1).
+
+While RejectSets reports true, the responder refuses every Set block but Control/Signal with BlockErrorSetNotPossible, the transaction brackets Control/Start and Control/Stop included, before Policy.Authorize and the station see it, and audits it as AuditRejectedByAR. That is what p-net does (src/common/pf\_dcp.c of p-net 67301c5fc7, pf\_dcp\_reject\_set\_requests and its caller: "Reject all set requests except signal LED when an AR with reject\_dcp\_set\_requests property set is active"); PI's Security Class 1 guideline was not read. Identify and Get are answered as before.
 
 ### type SetRefusal
 

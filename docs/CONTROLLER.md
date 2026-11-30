@@ -109,6 +109,12 @@ refused. A `RecordClient` of the application's takes one with
 `NewRecordClientWith`. What it covers and what it does not: SECURITY.md,
 "What a controller may send".
 
+`DeviceConfig.RejectDCPSet` sets RejectDCPsetRequests in the AR's
+properties: a device that honours it (go-profinet's does) refuses DCP Set
+requests, of any tool, while the AR exists. It is part of PROFINET
+Security Class 1 and authenticates nothing
+([SECURITY.md](../SECURITY.md#profinet-security-classes)).
+
 ## Shared devices
 
 Several controllers can share a device, each owning the submodules it

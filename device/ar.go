@@ -37,6 +37,9 @@ type ar struct {
 	ctrlName   string
 	ctrlPort   int
 	cmiTimeout time.Duration
+	// rejectDCPSet is RejectDCPsetRequests of the Connect's ARProperties:
+	// while the AR exists the device refuses DCP Set requests.
+	rejectDCPSet bool
 	// rpcAct is the AR's own activity for its calls to the controller
 	// (ApplicationReady): ARs do not share activities.
 	rpcAct *rpc.Activity
@@ -126,7 +129,7 @@ func (a *ar) infoLocked() ARInfo {
 	i := ARInfo{
 		ID: a.seq, UUID: a.uuid, Type: a.typ, SessionKey: a.sessionKey, State: a.state,
 		ControllerMAC: a.ctrlMAC, ControllerAddr: a.ctrlAddr, ControllerName: a.ctrlName,
-		CycleNanos: int64(a.cycle), CloseReason: a.reason,
+		CycleNanos: int64(a.cycle), CloseReason: a.reason, RejectDCPSet: a.rejectDCPSet,
 		SendClockFactor: a.outTiming.SendClockFactor, ReductionRatio: a.outTiming.ReductionRatio,
 		WatchdogFactor: a.outTiming.WatchdogFactor, DataHoldFactor: a.outTiming.DataHoldFactor,
 	}
@@ -577,6 +580,7 @@ func (d *Device) connect(ctx context.Context, from net.Addr, req *pnio.ConnectRe
 		ctrlObject:   arb.InitiatorObject,
 		ctrlName:     arb.StationName,
 		ctrlPort:     d.cfg.ControllerRPCPort,
+		rejectDCPSet: arb.Properties&pnio.ARPropRejectDCPSet != 0,
 		cmiTimeout:   time.Duration(arb.ActivityTimeoutFactor) * 100 * time.Millisecond,
 		expected:     req.Expected,
 		inLayout:     inL,

@@ -131,6 +131,10 @@ const (
 	AuditUnsupported
 	// AuditDenied: the Set block was refused by Policy.Authorize.
 	AuditDenied
+	// AuditRejectedByAR: the Set block was refused because the station
+	// rejects Set requests now ([SetGuard]): on an IO-Device, an AR whose
+	// controller set RejectDCPsetRequests exists.
+	AuditRejectedByAR
 )
 
 func (o AuditOutcome) String() string {
@@ -147,6 +151,8 @@ func (o AuditOutcome) String() string {
 		return "unsupported"
 	case AuditDenied:
 		return "denied"
+	case AuditRejectedByAR:
+		return "rejected-by-ar"
 	default:
 		return fmt.Sprintf("AuditOutcome(%d)", uint8(o))
 	}

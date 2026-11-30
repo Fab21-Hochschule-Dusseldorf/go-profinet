@@ -47,6 +47,26 @@ type DHCPSetter interface {
 	SetDHCP(p DHCPParameter, permanent bool) BlockError
 }
 
+// SetGuard is implemented by a [Station] that refuses DCP Set requests
+// as a whole at times. An IO-Device does while an AR exists whose
+// controller set RejectDCPsetRequests in its ARProperties
+// (pnio.ARPropRejectDCPSet, part of PROFINET Security Class 1).
+//
+// While RejectSets reports true, the responder refuses every Set block
+// but Control/Signal with BlockErrorSetNotPossible, the transaction
+// brackets Control/Start and Control/Stop included, before
+// Policy.Authorize and the station see it, and audits it as
+// AuditRejectedByAR. That is what p-net does (src/common/pf_dcp.c of
+// p-net 67301c5fc7, pf_dcp_reject_set_requests and its caller: "Reject
+// all set requests except signal LED when an AR with
+// reject_dcp_set_requests property set is active"); PI's Security Class 1
+// guideline was not read. Identify and Get are answered as before.
+type SetGuard interface {
+	// RejectSets reports whether Set requests are refused now. It is
+	// called on the responder's goroutine, once per Set request.
+	RejectSets() bool
+}
+
 // ResponderOptions configure a [Responder].
 type ResponderOptions struct {
 	// Logger receives diagnostics. nil logs nothing.
@@ -379,11 +399,15 @@ func (r *Responder) handleSet(ctx context.Context, src ethernet.MAC, f *Frame) {
 	r.stopHelloAsync()
 	r.transaction(src, f.Blocks)
 	resp := &Frame{FrameID: FrameIDGetSet, Service: ServiceSet, Type: TypeResponseSuccess, Xid: f.Xid}
+	g, guarded := r.station.(SetGuard)
+	rejecting := guarded && g.RejectSets()
 	for _, b := range f.Blocks {
 		outcome := AuditApplied
 		var code BlockError
 		if r.opts.Policy.ReadOnly && changes(b.ID) {
 			outcome, code = AuditReadOnly, BlockErrorSetNotPossible
+		} else if rejecting && b.ID != CtrlSignal {
+			outcome, code = AuditRejectedByAR, BlockErrorSetNotPossible
 		} else if code = r.authorize(ctx, src, b); code != BlockErrorNone {
 			outcome = AuditDenied
 		} else if code = r.apply(b); code != BlockErrorNone {

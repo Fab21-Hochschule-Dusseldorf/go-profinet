@@ -26,6 +26,95 @@ section ending with a `---` line and no `---` line inside a section.
 
 ---
 
+## v0.28.0
+
+**Date:** 2026-11-30
+**Previous release:** v0.27.0
+
+## Summary
+
+PROFINET security, which policy 1.7's review deferred, as far as public
+evidence allows: two of the three parts of Security Class 1, the
+RejectDCPsetRequests flag of a Connect and the CIM SNMP records. This is
+not Security Class 1: GSD signing, its third part, needs the GSDX
+specification and PI's signing service, and Security Classes 2 and 3 need
+the PROFINET Security specifications, all members-only
+(SECURITY.md, "PROFINET security classes"; docs/PI-MEMBERSHIP.md). The
+wire formats come from Wireshark's PNIO dissector and the behaviour from
+p-net 67301c5fc7's source; PI's Security Class 1 guideline was not read.
+Neither part authenticates anything. All API changes are additions; one
+default behaviour changed (below).
+
+## Changes
+
+### Added
+
+- **RejectDCPsetRequests** (`pnio.ARPropRejectDCPSet`, bit 27 of
+  ARProperties): `controller.DeviceConfig.RejectDCPSet` sets it in the
+  AR's Connect; `device.ARInfo.RejectDCPSet` reports it.
+- **`dcp.SetGuard`**: an optional interface of a `dcp.Station`. While
+  `RejectSets` reports true, the responder refuses every Set block but
+  Control/Signal (Start and Stop included) with "SET not possible by
+  local reasons", before `Policy.Authorize` and the station see it, and
+  audits it as the new **`dcp.AuditRejectedByAR`**. `Policy.ReadOnly` is
+  checked first.
+- **CIM SNMP records** (`pnio.CIMSNMPAdjust`, `pnio.CIMSNMPReal`,
+  `DecodeCIMSNMPAdjust`, `DecodeCIMSNMPReal`, `SNMPControl` with
+  `SNMPDisabled`, `SNMPReadOnly`, `SNMPReadWrite`, `MaxCommunityLen`,
+  `BlockCIMSNMPAdjust` 0x0300, `BlockCIMSNMPReal` 0x0302,
+  `IndexCIMSNMPAdjust` 0x8200, `IndexCIMSNMPReal` 0x8201). Validate
+  applies p-net's rules for a write.
+- **`device.SNMPConfig.Adjustable`** (opt-in): the device serves both
+  records on the interface submodule. A controller disables the SNMP
+  agent or replaces its communities with CIMSNMPAdjust; the access is
+  kept in `Config.Store` and restored at start; CIMSNMPReal reports it; a
+  read of CIMSNMPAdjust returns the control without the names; a
+  ResetToFactory of the communication parameters returns to `Community`.
+  An empty name keeps the current one. The agent stays read-only:
+  read-write access accepts both communities for reads. Refusals:
+  ERRORS.md, "PNIO status".
+- **`snmp.Agent.SetCommunities`** and **`snmp.Stats.Disabled`**: the
+  communities an agent accepts can be replaced while it runs; with none,
+  it drops every request.
+
+### Changed
+
+- **A device honours RejectDCPsetRequests.** go-profinet's device used to
+  ignore the bit; now, while an AR whose Connect set it is not closed, it
+  refuses DCP Set requests of every tool (name, IP, DHCP,
+  ResetToFactory), as p-net does. A controller that sets the bit gets what
+  it asked for; tools that rename or re-address a device under such an AR
+  get BlockError 5.
+
+### Breaking
+
+None in the API. Behaviour: the DCP Set refusal above, only with a
+controller that sets RejectDCPsetRequests.
+
+### Tests
+
+- `pnio`: golden vectors of both blocks (go-profinet's padding and p-net's
+  four padding octets), each decode error, `Validate`'s table,
+  `FuzzCIMSNMP`.
+- `dcp`: `TestSetGuardRejects` (every Set block and the transaction
+  brackets refused, Signal and Get answered, the audit and counters,
+  `Authorize` and the station never reached), `TestSetGuardReadOnlyFirst`.
+- `snmp`: `TestSetCommunities`.
+- `device`: `TestSNMPAdjust` (write, read, persistence across a restart,
+  the reset, each refusal), `TestSNMPAdjustReadWriteFirst`,
+  `TestSNMPNotAdjustable`, `TestSNMPAdjustStoreFailure`,
+  `TestSNMPAdjustStoredInvalid`, `TestRejectDCPSet`.
+- e2e on the virtual network: `TestSecurityClass1Parts` (go-profinet's
+  controller sets the flag: a tool's DCP SetName refused and its Signal
+  answered while the AR runs, accepted after it; the controller replaces
+  the SNMP community and reads CIMSNMPReal). Its capture decodes with
+  tshark 4.6.10 as "RejectDCPsetRequests: Rejected" and as a CIMSNMPAdjust
+  and CIMSNMPReal without an expert note. Not run against an independent
+  stack: profinet-interop's tshark (4.0.17) predates both, and its pinned
+  p-net build implements neither.
+
+---
+
 ## v0.27.0
 
 **Date:** 2026-11-30

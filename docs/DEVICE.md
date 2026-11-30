@@ -163,6 +163,12 @@ it), with a priority and a recovery profile (200 or 500 ms). A controller
 may change the role through the MRP records; `dev.MRPStatus()` reports the
 ring. `Config.SNMP` starts the read-only SNMP agent (v1/v2c: MIB-II
 system, interfaces and snmp groups, the LLDP-MIB of the device's ports).
+With `SNMPConfig.Adjustable`, a controller may change the agent's access
+(disabled, or another community) with the CIMSNMPAdjust record (0x8200) on
+the interface submodule and read it with CIMSNMPReal (0x8201), part of
+PROFINET Security Class 1; the access is stored with `Config.Store` and
+reset by ResetToFactory of the communication parameters. The agent stays
+read-only: read-write access accepts both communities for reads.
 The tested behaviour and its limits are in
 [FEATURE-STATUS.md](FEATURE-STATUS.md).
 
@@ -171,7 +177,10 @@ The tested behaviour and its limits are in
 `Config.DCPPolicy` (`dcp.Policy`) can make the device read-only for DCP Set
 and ResetToFactory, rate-limit requests per source, and report every Set
 block to an audit function. It is not a security class: source MAC
-addresses can be forged ([SECURITY.md](../SECURITY.md)).
+addresses can be forged ([SECURITY.md](../SECURITY.md)). While an AR whose
+controller set RejectDCPsetRequests (`ARInfo.RejectDCPSet`) is not closed,
+the device refuses every DCP Set block but Signal, as described in
+[DCP.md](DCP.md#restricted-modes).
 
 ## System redundancy (experimental)
 

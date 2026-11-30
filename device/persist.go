@@ -28,8 +28,11 @@ const DefaultStoreKey = "device"
 //   - DHCP options: a permanent DCP Set saves the new option; a temporary
 //     one leaves the stored options (as p-net).
 //   - I&M1 to I&M4: every accepted write.
+//   - The SNMP access a controller set with CIMSNMPAdjust
+//     (SNMPConfig.Adjustable): every accepted write, the community names
+//     included. A device that is not Adjustable ignores it.
 //   - ResetToFactory saves what it resets (empty I&M; an empty name and IP
-//     suite and the configured DHCP options).
+//     suite, the configured DHCP options and no SNMP access).
 //
 // A device saves before it applies: when the store fails, the DCP Set is
 // refused with "resource error" and the I&M write with "application write
@@ -49,6 +52,7 @@ type persisted struct {
 	IP      *storedIP           `json:"ip,omitempty"`
 	DHCP    []dcp.DHCPParameter `json:"dhcp,omitempty"`
 	IM      *storedIM           `json:"im,omitempty"`
+	SNMP    *storedSNMP         `json:"snmp,omitempty"`
 }
 
 const persistVersion = 1
@@ -136,6 +140,9 @@ func (d *Device) loadState() {
 	if err == nil && p.Name != nil && *p.Name != "" {
 		err = dcp.ValidateStationName(*p.Name)
 	}
+	if err == nil && p.SNMP != nil {
+		err = p.SNMP.validate()
+	}
 	if err != nil {
 		d.storeErr = fmt.Errorf("device: stored state %q: %w", d.storeKey, err)
 		d.log.Warnf("%v; starting from the configuration", d.storeErr)
@@ -154,6 +161,10 @@ func (d *Device) loadState() {
 	}
 	if p.IM != nil {
 		d.im = im
+	}
+	if p.SNMP != nil && d.snmpAdjustable() {
+		s := *p.SNMP
+		d.snmpAdj = &s
 	}
 }
 
