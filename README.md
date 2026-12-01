@@ -138,7 +138,7 @@ source and release notes; pnio-rs v0.1.0 and profinet-py 0.6.6 from their
 source and documentation ([docs/research/STACKS.md](docs/research/STACKS.md))
 as of October 2026. The p-net v2.0.0 cells are what its release notes and
 source say, not what go-profinet tested: the interop harness
-(profinet-interop v0.15.0) still builds p-net `ea5e554` (2023, the last
+(profinet-interop v0.16.1) still builds p-net `ea5e554` (2023, the last
 public tree with build files and ports), so every p-net result in
 INTEROPERABILITY.md is against that tree. go-profinet's experimental
 features (S2) are marked ◐; [docs/FEATURE-STATUS.md](docs/FEATURE-STATUS.md)
