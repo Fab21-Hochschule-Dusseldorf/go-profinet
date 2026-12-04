@@ -62,7 +62,25 @@ context.
 Errors are returned to the caller, not logged at an Error level.
 
 Logging is never on a cyclic hot path: the provider and consumer count,
-they do not log per frame.
+they do not log per frame. The scheduler and the dispatcher do not log at
+all (since v0.28.2): an expired data hold timer is logged with the abort
+it causes, and a change of the primary AR of an AR set is reported by
+`Device.SystemRedundancy`, not logged.
+
+A device and a controller deliver their entries to `Config.Logger` (and a
+controller's `Config.DCP.Logger`) on a goroutine of their own, in their
+order, through a queue of 256 entries (since v0.28.2; `NopLogger` and a
+nil Logger take none): no goroutine of theirs, cyclic, RPC or DCP, waits
+for the Logger. When the Logger has a `DebugEnabled` method
+(`NewSlogLogger`'s), they keep its answer and skip debug entries without
+formatting them while it is false, asking again after each entry
+delivered. An entry that does not fit is dropped, and
+the Logger receives "log: N entries dropped" before the next entry it
+gets. `Close` waits at most one second for the Logger to take the entries
+still queued; past that they are dropped, and a Logger call in progress
+ends on the queue's goroutine. Components used on their own (`rpc`,
+`dcp`, `alarm`, `mrp`, `snmp`, `lldp`) call their Logger on the calling
+goroutine.
 
 ## Metrics
 

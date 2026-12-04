@@ -138,7 +138,10 @@ ProvidesData reports whether a submodule of type t has a data object in an IOCR 
 
 ```go
 type Consumer struct {
-	// contains filtered or unexported fields
+
+	// hmu serializes Handle: its scratch copy of the C_SDU is handed to
+	// onUpdate outside mu.
+
 }
 ```
 
@@ -190,7 +193,7 @@ Handle processes one received frame.
 func (c *Consumer) OnUpdate(fn func(cSDU []byte, s DataStatus))
 ```
 
-OnUpdate registers a function called, on the receiving goroutine and under the consumer's lock, with every accepted C\_SDU. It must not block or retain the slice.
+OnUpdate registers a function called, on the receiving goroutine, with every accepted C\_SDU and its DataStatus, one call at a time, in the order of the frames. It is called without the consumer's lock, with a copy that is valid until it returns: it may call the consumer's other methods, and it must not block or retain the slice.
 
 #### func (Consumer) Read
 

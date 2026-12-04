@@ -149,7 +149,7 @@ type Logger interface {
 
 Logger is the logging interface accepted by controllers, devices and the protocol engines. Implement it to integrate any logging library.
 
-Logging is silent by default. Methods are invoked synchronously on the protocol path and must not block.
+Logging is silent by default. A controller and a device call the Logger on a goroutine of their own, through a bounded queue: an entry that does not fit is dropped and the count is logged before the next entry (OBSERVABILITY.md). Components used on their own call it on the protocol path, so there its methods must not block.
 
 #### func NewSlogLogger
 

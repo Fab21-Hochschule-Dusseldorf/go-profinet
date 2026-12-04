@@ -145,17 +145,13 @@ func (d *Device) srOutput(a *ar, st rt.DataStatus) bool {
 	changed := false
 	switch {
 	case req == rt.PrimaryRequest && s.prim != a:
-		old := s.prim
 		s.prim, changed = a, true
 		if s.rdht != nil {
 			s.rdht.Stop()
 			s.rdht = nil
 		}
-		if old != nil {
-			d.log.Infof("device: AR set: AR %d primary instead of AR %d", a.sr.number, old.sr.number)
-		} else {
-			d.log.Infof("device: AR set: AR %d primary", a.sr.number)
-		}
+		// On the dispatcher: no log entry; SystemRedundancy reports the
+		// primary.
 	case req != rt.PrimaryRequest && s.prim == a:
 		s.prim, changed = nil, true
 		d.srNoPrimaryLocked(s)

@@ -26,6 +26,93 @@ section ending with a `---` line and no `---` line inside a section.
 
 ---
 
+## v0.28.2
+
+**Date:** 2026-12-04
+**Previous release:** v0.28.1
+
+## Summary
+
+Logging no longer holds a device's or a controller's protocol work, for
+policy 1.8 (CONC-R01, CONC-R02). A device and a controller deliver their
+log entries to `Config.Logger` (and a controller's `DCP.Logger`),
+`NewStdLogger` included, on a goroutine of their own through a bounded
+queue, so their cyclic, RPC and DCP goroutines never wait for it; debug
+entries a Logger does not take are skipped unformatted; the scheduler and
+the dispatcher log nothing; `rt.Consumer` calls `OnUpdate` without its
+lock. No API change.
+
+Policy 1.8 review of go-profinet: this release **closes PN-2 and PN-9**
+(GHSA-7w7j-j8rx-54xp) for a device and a controller. What stays of PN-9:
+`rpc`, `dcp`, `mrp`, `snmp` and `lldp` components used on their own still
+call their Logger on the calling goroutine, and a device's entries under
+its MRP lock, the MRP entity's lock and a controller's `setMu` are queued
+under them, not moved out. It **mitigates PN-10** (`rt.Consumer.OnUpdate`
+runs without the consumer's lock; `l2.Matcher` and lldp and mrp
+`OnChange` are unchanged). **Open:** PN-1, PN-3, PN-4, PN-5, PN-6, PN-7,
+PN-8, PN-11, PN-12 and PN-13. go-profinet is not yet compliant with policy
+1.8.
+
+## Changes
+
+### Fixed
+
+- **device, controller**: the entries for `Config.Logger` (and the
+  controller's `Config.DCP.Logger`) go through a queue of 256 entries that
+  one goroutine of the component delivers, in their order, to the RPC
+  server and client, the DCP responder or client, the scheduler, the
+  dispatcher, the alarm and MRP code and every other goroutine of the
+  component alike. None of them waits for the Logger. An entry that does
+  not fit is dropped; the Logger receives "log: N entries dropped" before
+  the next entry it gets. `Close` waits at most one second for the entries
+  still queued. A nil Logger and `NopLogger` start no goroutine.
+- **device, controller**: when the Logger has a `DebugEnabled` method
+  (`NewSlogLogger`'s), its answer is kept and debug entries are skipped,
+  without being formatted, while it is false; it is asked again after each
+  entry delivered. A packet the RPC server or the DCP responder drops thus
+  costs no formatting at a level the Logger does not take.
+- **device**: the scheduler and the dispatcher log nothing. An expired
+  data hold timer and an abort by the controller's ERR PDU are logged by
+  the abort, after the AR's lock is released; a transition is logged
+  outside the AR's lock; a change of the primary AR of an AR set is no
+  longer logged (`Device.SystemRedundancy` reports it).
+- **rt**: `Consumer.Handle` copies an accepted C_SDU into a buffer of the
+  consumer and calls `OnUpdate` with it after releasing the consumer's
+  lock, so `Check`, `Read` and `Stats` never wait for `OnUpdate`, which
+  may now call them. Calls stay one at a time and in frame order; no
+  allocation.
+
+### Breaking
+
+None in the API (gorelease: compatible, patch). Behaviour: log entries of
+a device and a controller reach the Logger after the call that logged
+them returns, and can be dropped (counted, as above);
+`rt.Consumer.OnUpdate` no longer runs under the consumer's lock.
+
+### Tests
+
+- `internal/logx`: `TestLaneDelivers` (printf, request and field entries
+  reach the Logger as before, in order), `TestLaneNeverWaits` (C1, C11:
+  with a Logger that blocks, logging returns, overflow is counted, `Close`
+  returns at its bound), `TestLaneReportsDrops`, `TestLaneLevel`.
+- `device`: `TestLoggingLane` (C1, C8: with `NewStdLogger` on a writer
+  that takes nothing, ARs are established, cyclic data flows both ways,
+  the data hold time, the controller's ERR PDU and `AbortAR` end them, and
+  `Close` returns), `TestLoggingLaneAcyclic` (C1, C8: with such a Logger,
+  after malformed RPC packets and DCP requests, a DCP Identify, Get and
+  Signal are answered and an AR is established, read and released). Both
+  do not complete on v0.28.1. `TestCyclicPathAllocatesNothingWithALogger`
+  (C12), `TestNopLoggerHasNoLane`.
+- `controller`: `TestLoggingLane` (C1, C8: a controller and a device with
+  such a Logger, also as `DCP.Logger`, connect and exchange cyclic data,
+  and both close).
+- `rt`: `TestConsumerUpdateOutsideTheLock` (C1),
+  `TestConsumerHandleAllocs` (C12: zero allocations per frame);
+  `TestProviderTickAllocs` and `TestCyclicPathAllocatesNothingUnset`
+  unchanged.
+
+---
+
 ## v0.28.1
 
 **Date:** 2026-12-01

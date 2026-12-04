@@ -142,7 +142,8 @@ type Config struct {
 	// connected starts its connection at once, with the MAC and IP
 	// address from the Hello and without an Identify.
 	IgnoreHello bool
-	// Logger receives diagnostics. nil logs nothing.
+	// Logger receives diagnostics, on a goroutine of the component
+	// through a bounded queue (profinet.Logger). nil logs nothing.
 	Logger profinet.Logger
 	// Metrics receives the state changes, connects, aborts, record
 	// accesses, alarms and retries of every device. nil collects nothing.
@@ -164,6 +165,8 @@ Config configures a [Controller](#type-controller).
 
 ```go
 type Controller struct {
+
+	// lane delivers the log entries to Config.Logger; nil without one.
 
 	// rpcPort is cfg.RPCPort, validated by New.
 
