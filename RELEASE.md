@@ -26,6 +26,57 @@ section ending with a `---` line and no `---` line inside a section.
 
 ---
 
+## v0.29.1
+
+**Date:** 2026-12-04
+**Previous release:** v0.29.0
+
+## Summary
+
+`controller.Device.Reparameterize` reports a refusal of the controller's
+allow-list to `Allowlist.Refused` before it waits for another
+re-parameterization of the device, with no lock of the device held. A
+`Refused` that called `Reparameterize` used to wait for itself, and one
+that blocked held every other re-parameterization of the device. No API
+change.
+
+## Changes
+
+### Fixed
+
+- **controller**: `Device.Reparameterize` called `Allowlist.Refused`
+  while it held the device's re-parameterization lock. A `Refused` that
+  called `Reparameterize` (of the same device) never returned, nor did the
+  call it was reporting; a `Refused` that blocked kept every other
+  `Reparameterize` of the device waiting. The allow-list is now asked
+  about every step, and a refusal reported, before `Reparameterize` takes
+  the lock; once it has the lock it checks again that the device is
+  running (profinet.ErrInvalidState otherwise). What is checked, and the
+  error a refusal returns, are unchanged.
+
+### Breaking
+
+None (gorelease: compatible, patch). Behaviour: a refusal of
+`Reparameterize` is reported to `Refused` before the call waits for a
+re-parameterization in progress, rather than after it.
+
+Consumers (go.mod of every otfabric repository): profinetctl and
+profinet-interop (`own/go-profinet`) require v0.28.1. profinetctl calls
+`Reparameterize` and sets `Allowlist.Refused` to record refusals; neither
+calls `Reparameterize` from `Refused`, and nothing they observe changes.
+
+### Tests
+
+- `controller`: `TestReparameterizeRefusedReentrant` (C2: a `Refused`
+  that calls `Reparameterize` returns, and so does the refused call),
+  `TestReparameterizeRefusedBlocking` (C1: while one call's `Refused`
+  blocks, another `Reparameterize` of the device completes),
+  `TestReparameterizeStoppedWhileWaiting` (a call that waited for the lock
+  and finds the device stopped fails with profinet.ErrInvalidState). The
+  first two do not complete on v0.29.0.
+
+---
+
 ## v0.29.0
 
 **Date:** 2026-12-04

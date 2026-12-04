@@ -1398,18 +1398,20 @@ func (d *Device) applicationReady(cb pnio.ControlBlock) bool {
 // sends no ApplicationReady makes it fail with profinet.ErrTimeout and
 // aborts the AR (profinet.ErrAborted when the AR ends first), which then
 // reconnects.
+//
+// The allow-list (Config.Allowed) is asked about every step before the
+// first is sent, and before Reparameterize waits for one in progress: a
+// refusal is reported to Allowlist.Refused with no lock of the device
+// held, so Refused may call Reparameterize, and one that blocks holds no
+// other re-parameterization.
 func (d *Device) Reparameterize(ctx context.Context, params []Parameter) error {
-	d.reparam.Lock()
-	defer d.reparam.Unlock()
-	d.mu.Lock()
-	a := d.ar
-	running := a != nil && d.state == StateRunning
-	d.mu.Unlock()
-	if !running {
-		return fmt.Errorf("controller: %s: re-parameterize: %w: not running", d.cfg.StationName, profinet.ErrInvalidState)
+	a, err := d.reparamAR()
+	if err != nil {
+		return err
 	}
-	// The allow-list is asked about every step before the first is
-	// sent: a refusal after PrmBegin would leave the AR parameterizing.
+	// A refusal after PrmBegin would leave the AR parameterizing. The
+	// allow-list does not depend on the AR, so its answer stands for the
+	// AR found once the lock is taken.
 	steps := []Refusal{{Op: OpPrmBegin}}
 	for _, p := range params {
 		steps = append(steps, Refusal{Op: OpWrite, Record: d.record(p)})
@@ -1420,6 +1422,11 @@ func (d *Device) Reparameterize(ctx context.Context, params []Parameter) error {
 		if err := d.c.allow.check(ctx, r); err != nil {
 			return fmt.Errorf("controller: %s: re-parameterize: %w", d.cfg.StationName, err)
 		}
+	}
+	d.reparam.Lock()
+	defer d.reparam.Unlock()
+	if a, err = d.reparamAR(); err != nil {
+		return err
 	}
 	ready := make(chan struct{})
 	d.mu.Lock()
@@ -1506,6 +1513,18 @@ func (d *Device) parameters() []Parameter {
 }
 
 // record returns the address of a parameter (parameterRecord).
+// reparamAR returns the AR of a running device, for Reparameterize.
+func (d *Device) reparamAR() (*arState, error) {
+	d.mu.Lock()
+	a := d.ar
+	running := a != nil && d.state == StateRunning
+	d.mu.Unlock()
+	if !running {
+		return nil, fmt.Errorf("controller: %s: re-parameterize: %w: not running", d.cfg.StationName, profinet.ErrInvalidState)
+	}
+	return a, nil
+}
+
 func (d *Device) record(p Parameter) Record { return parameterRecord(d.cfg.Model, p) }
 
 // parameterRecord returns the address of a parameter: the API of the

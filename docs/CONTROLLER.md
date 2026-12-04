@@ -104,7 +104,9 @@ controller sends: by operation class, record index range and, with
 `*controller.NotAllowedError` (`profinet.ErrNotAllowed`) before anything is
 sent, is reported to `Refused` and logged, and is no `Metrics.OnRecord`.
 `AddDevice` refuses a device whose startup it does not allow, and
-`Reparameterize` checks every step before PrmBegin. A Release is never
+`Reparameterize` checks every step before PrmBegin, and before it waits
+for a re-parameterization of the device in progress: `Refused` runs with
+no lock of the device held, and may call `Reparameterize`. A Release is never
 refused. A `RecordClient` of the application's takes one with
 `NewRecordClientWith`. What it covers and what it does not: SECURITY.md,
 "What a controller may send".
