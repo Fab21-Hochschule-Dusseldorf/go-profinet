@@ -5,6 +5,8 @@ package controller
 import (
 	"context"
 	"errors"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -203,5 +205,137 @@ func TestReparameterizeRetry(t *testing.T) {
 	var se *pnio.StatusError
 	if !errors.As(err, &se) || se.Status.Code2 != 3 || begins.Load() != before+1 {
 		t.Fatalf("other refusal: %v (%d PrmBegins)", err, begins.Load()-before)
+	}
+}
+
+// TestReparameterizeRefusedReentrant (C2): Allowlist.Refused, called for a
+// re-parameterization its allow-list refuses, may itself call
+// Reparameterize; both return. Refused used to run while Reparameterize
+// held the device's re-parameterization lock, and the nested call waited
+// for it for good.
+func TestReparameterizeRefusedReentrant(t *testing.T) {
+	var cd *Device
+	inner := make(chan error, 1)
+	allowed := &Allowlist{
+		Operations:   []Operation{OpConnect, OpRead, OpWrite, OpPrmBegin, OpPrmEnd},
+		WriteIndexes: []IndexRange{{0x10, 0x10}},
+		Refused: func(Refusal) {
+			inner <- cd.Reparameterize(context.Background(), []Parameter{{Slot: 2, Subslot: 1, Index: 0x10, Data: []byte{0, 8}}})
+		},
+	}
+	cd = runningAllowed(t, allowed)
+	outer := make(chan error, 1)
+	go func() {
+		outer <- cd.Reparameterize(context.Background(), []Parameter{{Slot: 2, Subslot: 1, Index: 0x11, Data: []byte{1}}})
+	}()
+	select {
+	case err := <-outer:
+		if !errors.Is(err, profinet.ErrNotAllowed) {
+			t.Fatalf("refused re-parameterization: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a Reparameterize whose Refused calls Reparameterize did not return")
+	}
+	if err := <-inner; err != nil {
+		t.Fatalf("Reparameterize from Refused: %v", err)
+	}
+	if b, err := cd.ReadRecord(context.Background(), Record{Slot: 2, Subslot: 1, Index: 0x10}, 0); err != nil || b[1] != 8 {
+		t.Fatalf("record % x %v", b, err)
+	}
+}
+
+// TestReparameterizeRefusedBlocking (C1): a Refused that blocks holds its
+// own Reparameterize only; another one of the device runs to the end
+// meanwhile.
+func TestReparameterizeRefusedBlocking(t *testing.T) {
+	gate, entered := make(chan struct{}), make(chan struct{})
+	allowed := &Allowlist{
+		Operations:   []Operation{OpConnect, OpRead, OpWrite, OpPrmBegin, OpPrmEnd},
+		WriteIndexes: []IndexRange{{0x10, 0x10}},
+		Refused: func(Refusal) {
+			close(entered)
+			<-gate
+		},
+	}
+	cd := runningAllowed(t, allowed)
+	refused := make(chan error, 1)
+	go func() {
+		refused <- cd.Reparameterize(context.Background(), []Parameter{{Slot: 2, Subslot: 1, Index: 0x11, Data: []byte{1}}})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		close(gate)
+		t.Fatal("Refused not called")
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- cd.Reparameterize(context.Background(), []Parameter{{Slot: 2, Subslot: 1, Index: 0x10, Data: []byte{0, 9}}})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			close(gate)
+			t.Fatalf("Reparameterize while another one's Refused blocks: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		close(gate)
+		t.Fatalf("a blocking Refused held another Reparameterize of the device (then: %v)", <-done)
+	}
+	close(gate)
+	if err := <-refused; !errors.Is(err, profinet.ErrNotAllowed) {
+		t.Fatalf("refused re-parameterization: %v", err)
+	}
+}
+
+// runningAllowed returns a running device of a controller with the
+// allow-list a.
+func runningAllowed(t *testing.T, a *Allowlist) *Device {
+	t.Helper()
+	n := newNet(t)
+	c, _ := n.controller(func(cfg *Config) { cfg.Allowed = a })
+	n.device(devIP)
+	cd, err := c.AddDevice(DeviceConfig{StationName: "dut", Model: testModel(), DataHoldFactor: 1000, WatchdogFactor: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, cd, StateRunning, 10*time.Second)
+	return cd
+}
+
+// TestReparameterizeStoppedWhileWaiting: a Reparameterize that waited for
+// another one of the device and finds it no longer running fails with
+// profinet.ErrInvalidState without sending anything.
+func TestReparameterizeStoppedWhileWaiting(t *testing.T) {
+	n := newNet(t)
+	c, _ := n.controller()
+	dev, _ := n.device(devIP)
+	cd, err := c.AddDevice(DeviceConfig{StationName: "dut", Model: testModel()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, cd, StateRunning, 10*time.Second)
+	cd.reparam.Lock() // a re-parameterization in progress
+	done := make(chan error, 1)
+	go func() {
+		done <- cd.Reparameterize(context.Background(), []Parameter{{Slot: 2, Subslot: 1, Index: 0x10, Data: []byte{0, 3}}})
+	}()
+	eventually(t, 10*time.Second, "Reparameterize waiting for the lock", func() bool {
+		buf := make([]byte, 1<<20)
+		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			if strings.Contains(g, "(*Device).Reparameterize") && strings.Contains(g, "sync.(*Mutex).Lock") {
+				return true
+			}
+		}
+		return false
+	})
+	_ = dev.Close()
+	eventually(t, 10*time.Second, "the device not running", func() bool {
+		st, _ := cd.State()
+		return st != StateRunning
+	})
+	cd.reparam.Unlock()
+	if err := <-done; !errors.Is(err, profinet.ErrInvalidState) {
+		t.Fatalf("Reparameterize: %v", err)
 	}
 }
