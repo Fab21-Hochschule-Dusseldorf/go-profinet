@@ -114,14 +114,14 @@ keeps Prometheus-style counters this way.
 | `dcp.Responder` | `Stats()` | `Identify`, `Get`, `Set`, `Malformed`, `Ignored` (not for this station), `RateLimited`, `Refused` (Set blocks refused, including those answered with "resource error" during another requester's transaction), `Callbacks` (`Policy.Authorize` and `Policy.Audit` running, and those `Close` abandoned) |
 | `lldp.Agent` | `Sent()`, `Malformed()` | LLDP frames sent, frames that did not decode |
 | `rpc.Client` | `Malformed()`, `Foreign()` | packets that did not decode, packets for a call from another host than the called one (dropped) |
-| `rpc.Server` | `Stats()` | `Requests`, `Retransmits` (answered from the response cache), `Malformed`, `Rejected`, `Busy`, `HandlerFailures` (calls whose handler panicked or called `runtime.Goexit`, answered with a FAULT) |
+| `rpc.Server` | `Stats()` | `Requests`, `Retransmits` (answered from the response cache), `Malformed`, `Rejected`, `Busy` (rejected with `StatusServerTooBusy`: no activity state free, a newer call on an executing activity, or no worker within `HandlerTimeout`), `Cancelled` (calls the client cancelled), `HandlerFailures` (calls whose handler panicked or called `runtime.Goexit`, answered with a FAULT) |
 | `alarm.Manager` | `Malformed()`, `Unknown()` | RTA PDUs that did not decode, PDUs for no endpoint |
 | `alarm.Endpoint` | `Stats()` | `Sent`, `Received`, `Retransmits`, `Duplicates`, `OutOfSequence`, `Acks`, `Nacks`, `Busy` |
 | `rt.Provider` | `Stats()` | `Sent`, `SendErrors` |
 | `rt.Consumer` | `Stats()` | `Received`, `Stale` (cycle counter did not advance), `Malformed`, `WrongSource`, `Expired` (watchdog), `LastCounter` |
 | `rt.Task` | `Stats()` | `Cycles`, `Missed`, `MaxLateness`, `MeanLateness`, `MinInterval`, `MaxInterval`: the scheduling jitter of a provider or watchdog |
 | `rt.Dispatcher` | `Unknown()` | cyclic frames for no consumer |
-| `device.Device` | `Stats()` | the `dcp.Responder` and `rpc.Server` counters above, `UnknownFrames` (cyclic frames for no AR), per IOCAR (`ARs`, keyed by `ARInfo.ID`) the `rt.Consumer` and `rt.Provider` counters: output frames from another source, stale, malformed, watchdog expiries; and `Callbacks` (`profinet.CallbackStats`): the application callbacks running and those abandoned by an AR's abort or by `Close` |
+| `device.Device` | `Stats()` | the `dcp.Responder` and `rpc.Server` counters above, `UnknownFrames` (cyclic frames for no AR), per IOCAR (`ARs`, keyed by `ARInfo.ID`) the `rt.Consumer` and `rt.Provider` counters: output frames from another source, stale, malformed, watchdog expiries; `Callbacks` (`profinet.CallbackStats`): the application callbacks running and those abandoned by an AR's abort, by their request's deadline or by `Close`; and `Busy`: the RPC requests refused at once because every reservation for application code (6 of the 8 RPC workers, one per source address) or its source's was taken |
 | `controller.Device` | `Stats()` | `Connects`, `Aborts`, `Alarms`, and the `Provider`, `Consumer` and `Cycle` stats of the current AR |
 | `controller.Controller` | `Callbacks()` | the `OnState`, `OnAlarm` and `Metrics` calls of its devices that run, and those `Close` abandoned |
 | `netstack.Stack` | `Stats()` | `ReceivedIP`, `SentIP`, `BadChecksum`, `Fragments`, `NoSocket`, `Overflow`, `ARPRequests`, `ARPReplys` |

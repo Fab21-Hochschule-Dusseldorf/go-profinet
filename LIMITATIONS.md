@@ -442,10 +442,16 @@ that is still running when `Close` reaches its bound (`CloseTimeout`,
 since v0.29.0), and a device abandons an `AlarmAck` or `PrmEnd` of an AR
 whose abort was admitted. An abandoned callback goes on running on its own
 goroutine until it returns: the library cannot stop application code, it
-only stops waiting for it. Outside `Close`, a controller's `OnState` and
-`OnAlarm` and a device's other `Handler` methods are still waited for
-without a bound by the goroutine that calls them, and an `rpc.Handler` of a
-standalone `rpc.Server` holds its worker until it returns.
+only stops waiting for it. A device's RPC worker also stops waiting for
+`Authorize`, `ReadRecord` and `WriteRecord` at their request's deadline;
+an abandoned one keeps its request's reservation (6 for the device's 8 RPC
+workers, one per source address) until it returns, so callbacks that never return make the device
+refuse Connect, Control, Read and Write at once, though it still serves
+Release. Outside `Close`, a controller's `OnState` and `OnAlarm`, a
+device's `StateChanged`, `Events` and `Store.Save` on an RPC worker, and
+its DCP callbacks are still waited for without a bound by the goroutine
+that calls them, and an `rpc.Handler` of a standalone `rpc.Server` holds
+its worker until it returns.
 
 ## Verification
 

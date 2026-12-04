@@ -107,7 +107,8 @@ do not grant it on shared hosts. The virtual network (`vnet`) needs none.
   allocates, rejects trailing or inconsistent data and is fuzzed
   (`make fuzz`); malformed input is dropped and counted, never a panic.
 - Resources are bounded: RPC messages (64 KiB, 256 fragments), RPC
-  activities and handler workers, ARs per device, subscription queues, alarm
+  activities and handler workers (of a device's 8, at most 6 serve
+  requests that run application code, one per source address), ARs per device, subscription queues, alarm
   windows, GSDML documents (64 MiB and 1 048 576 elements; `encoding/xml`
   fetches no DTD and expands no entity beyond the predefined five, and
   `gsdml.Parse` refuses an internal DTD subset, whose declarations it
@@ -175,10 +176,10 @@ identities below.
 | Classes | Connect (IOCAR and IOSAR), Read and ReadImplicit, Write (each item of a WriteMultiple), Control PrmBegin, PrmEnd and PrmEnd plug | each Set block: name, IP suite, DHCP options, Signal, ResetToFactory, FactoryReset, unknown blocks |
 | Every path | every record the device would serve, I&M, PDev, MRP, diagnosis and model records included: the device asks before it reads or writes its own state, and before `Handler.ReadRecord` and `Handler.WriteRecord` | every block that passed the read-only mode, before the station (or `Config.ApplyIP`, `Config.SetDHCP`, `Handler`) sees it |
 | Not asked | Release (it ends what the Connect granted); a request the device refuses itself | Identify, Get and Hello (answered to whoever asks, as DCP defines); the transaction brackets Control/Start and Control/Stop, which change nothing |
-| Goroutine | the RPC worker of the request; up to 8 run at once (`rpc.ServerOptions.Workers`) | the responder's goroutine: no other DCP request is answered while it runs |
-| Held while it runs | the worker; a Connect holds no reservation, no frame ID and nothing of an AR it would replace | the responder |
-| Context | the RPC call's: 30 s (`rpc.ServerOptions.HandlerTimeout`) and ended by `Device.Close`; a Connect's also by its CM activity timeout (ActivityTimeoutFactor × 100 ms) | the responder's: ended by `Close`, no deadline |
-| A late allow | after the context ended, or after the AR of a Read, Write or Control closed: refused with `device.ErrLateDecision` | after the responder closed: refused |
+| Goroutine | the RPC worker of the request; at most 6 of the 8 workers serve requests that run application code, one source (an IPv4 address or an IPv6 /64) one of them, and a request beyond them is refused at once (PNIORW "resource busy", CMRPC "out of memory"; `Stats.Busy`) | the responder's goroutine: no other DCP request is answered while it runs |
+| Held while it runs | the worker and one of the 6 reservations, kept until the decision returns, also after the worker stopped waiting; a Connect holds no AR reservation, no frame ID and nothing of an AR it would replace | the responder |
+| Context | the RPC call's: 30 s from the complete request (`rpc.ServerOptions.HandlerTimeout`), ended by the controller's CL-RPC cancel and by `Device.Close`; a Connect's also by its CM activity timeout (ActivityTimeoutFactor × 100 ms). The worker stops waiting when it ends | the responder's: ended by `Close`, no deadline |
+| A late allow | after the context ended, or after the AR of a Read, Write or Control closed, and a decision that had not returned when its context ended: refused with `device.ErrLateDecision` | after the responder closed: refused |
 | Refusal | a `*pnio.StatusError` selects the status; otherwise a Read or Write is answered "access denied" (PNIORW 0xB6) and a Connect or Control CMRPC "state conflict", the status the device already answers a Connect it cannot take now | a `*dcp.RefusalError` selects the BlockError; otherwise "SET not possible by local reasons" |
 | Panics or `runtime.Goexit` | refuses (`device.ErrDecisionFailed`); the worker goes on | refuses; the responder goes on |
 | Input | `device.Request`, a description: `Data` is a copy | `dcp.SetRequest`, a description: `Data` is a copy |

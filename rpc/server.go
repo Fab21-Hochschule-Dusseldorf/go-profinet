@@ -66,12 +66,17 @@ type ServerOptions struct {
 	MaxActivities int
 	// Workers bounds the handlers running at the same time; further
 	// complete requests wait for a worker (and are answered WORKING to a
-	// ping meanwhile). Zero means 8.
+	// ping meanwhile) until HandlerTimeout: then they are rejected with
+	// StatusServerTooBusy. Zero means 8.
 	Workers int
 	// ResponseTTL is how long a response is kept to answer a
 	// retransmitted request. Zero means 30 s.
 	ResponseTTL time.Duration
-	// HandlerTimeout bounds one handler call. Zero means 30 s.
+	// HandlerTimeout bounds one call from when its request is complete:
+	// its wait for a worker and its handler, whose context ends then. A
+	// CL-RPC cancel of the client ends the context too, and a call still
+	// waiting for a worker is answered with a FAULT (StatusFaultCancel)
+	// without running. Zero means 30 s.
 	HandlerTimeout time.Duration
 	// Logger receives diagnostics. nil logs nothing.
 	Logger profinet.Logger
@@ -100,11 +105,23 @@ type serverActivity struct {
 	// touched orders the activities by their last use for eviction; the
 	// clock cannot, as two uses can share a timestamp on Windows.
 	touched uint64
+	// cancel ends the context of the executing call, at the client's
+	// CL-RPC cancel.
+	cancel context.CancelCauseFunc
 }
+
+// errCallCancelled is the cause of a call's context the client cancelled.
+var errCallCancelled = errors.New("rpc: call cancelled by the client")
 
 // ServerStats are the counters of a [Server].
 type ServerStats struct {
+	// Busy counts the calls rejected with StatusServerTooBusy: no state
+	// free for a new activity, a newer call on an activity whose call
+	// still executes, or no worker free within HandlerTimeout.
 	Requests, Retransmits, Malformed, Rejected, Busy uint64
+	// Cancelled counts the calls the client cancelled (CL-RPC cancel)
+	// while they waited for a worker or ran; one that waited never ran.
+	Cancelled uint64
 	// HandlerFailures counts the calls whose handler panicked or ended
 	// its goroutine (runtime.Goexit); each was answered with a FAULT.
 	HandlerFailures uint64
@@ -127,7 +144,7 @@ type Server struct {
 
 	sem chan struct{}
 
-	requests, retransmits, malformed, rejected, busy, failed atomic.Uint64
+	requests, retransmits, malformed, rejected, busy, failed, cancelled atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -199,6 +216,7 @@ func (s *Server) Stats() ServerStats {
 		Malformed:   s.malformed.Load(),
 		Rejected:    s.rejected.Load(),
 		Busy:        s.busy.Load(),
+		Cancelled:   s.cancelled.Load(),
 
 		HandlerFailures: s.failed.Load(),
 	}
@@ -301,10 +319,16 @@ func (s *Server) packet(addr net.Addr, h *Header, body []byte) {
 			a.resp = nil
 		}
 		s.mu.Unlock()
-	case TypeFack, TypeCancel:
-		if h.Type == TypeCancel {
-			s.control(addr, h, TypeCancelAck, nil)
+	case TypeCancel:
+		s.mu.Lock()
+		if a := s.acts[h.Activity]; a != nil && a.seq == h.SeqNum && a.state == actExecuting && a.cancel != nil {
+			a.cancel(errCallCancelled)
+			a.cancel = nil
+			s.cancelled.Add(1)
 		}
+		s.mu.Unlock()
+		s.control(addr, h, TypeCancelAck, nil)
+	case TypeFack:
 	case TypeResponse, TypeFault, TypeWorking, TypeNoCall, TypeReject, TypeCancelAck:
 		// Client-side packets.
 	}
@@ -381,26 +405,41 @@ func (s *Server) request(addr net.Addr, h *Header, body []byte) {
 	a.state = actExecuting
 	a.asm = nil
 	reg, known := s.handlers[h.Iface]
-	s.mu.Unlock()
-
-	s.requests.Add(1)
 	if !known || h.IfaceVersion&0xFFFF != uint32(reg.major) {
+		s.mu.Unlock()
+		s.requests.Add(1)
 		s.rejected.Add(1)
 		s.finish(h, a, s.faultPackets(h, true, StatusUnknownIf))
 		return
 	}
+	// The call's context starts now: HandlerTimeout bounds its wait for a
+	// worker and its handler, and the client's cancel ends it.
+	cctx, ccancel := context.WithCancelCause(s.ctx)
+	ctx, cancel := context.WithTimeout(cctx, s.opts.HandlerTimeout)
+	a.cancel = ccancel
+	s.mu.Unlock()
+
+	s.requests.Add(1)
 	req := &Request{Header: *h, Body: full, Addr: addr}
 	// At most one call per activity executes, so the goroutines waiting
 	// for a worker are bounded by MaxActivities.
 	s.wg.Go(func() {
+		defer ccancel(nil)
+		defer cancel()
 		select {
 		case s.sem <- struct{}{}:
-		case <-s.ctx.Done():
+		case <-ctx.Done():
+			switch {
+			case s.ctx.Err() != nil:
+			case errors.Is(context.Cause(ctx), errCallCancelled):
+				s.finish(h, a, s.faultPackets(h, false, StatusFaultCancel))
+			default:
+				s.busy.Add(1)
+				s.finish(h, a, s.faultPackets(h, true, StatusServerTooBusy))
+			}
 			return
 		}
 		defer func() { <-s.sem }()
-		ctx, cancel := context.WithTimeout(s.ctx, s.opts.HandlerTimeout)
-		defer cancel()
 		// The handler runs guarded: one that panics or calls
 		// runtime.Goexit would otherwise end the process, or end this
 		// worker before it answers and leave the activity executing for
@@ -463,6 +502,7 @@ func (s *Server) finish(h *Header, a *serverActivity, pkts [][]byte) {
 	if a.seq == h.SeqNum {
 		a.state = actDone
 		a.resp = pkts
+		a.cancel = nil
 		s.touch(a)
 	}
 	s.mu.Unlock()

@@ -38,6 +38,13 @@ srv.Register(pnio.DeviceInterface, 1, rpc.HandlerFunc(func(ctx context.Context, 
   30 s).
 - `Workers` (8) handlers run at the same time; `MaxActivities` (64) bound
   the state the server keeps.
+- `HandlerTimeout` (30 s) bounds a call from when its request is complete:
+  a request that finds no worker within it is rejected with
+  `StatusServerTooBusy`, and the handler's context ends at it (since
+  v0.29.0).
+- A CL-RPC cancel of the client ends the context of its call; a call still
+  waiting for a worker is answered with a FAULT (`StatusFaultCancel`) and
+  its handler never runs (`ServerStats.Cancelled`, since v0.29.0).
 - A handler returns a body or a `*rpc.Fault` (FAULT or REJECT with a status).
 - Each handler call runs on a goroutine of its own while the worker waits
   (since v0.27.0): one that panics or calls `runtime.Goexit` is answered

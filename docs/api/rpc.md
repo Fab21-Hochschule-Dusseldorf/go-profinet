@@ -45,6 +45,7 @@ const (
 	StatusServerTooBusy  uint32 = 0x1C010014 // nca_server_too_busy
 	StatusUnsupportedTyp uint32 = 0x1C010017 // nca_unsupported_type
 	StatusFaultUnspec    uint32 = 0x1C000012 // nca_s_fault_unspec
+	StatusFaultCancel    uint32 = 0x1C00000D // nca_s_fault_cancel
 )
 ```
 
@@ -508,12 +509,17 @@ type ServerOptions struct {
 	MaxActivities int
 	// Workers bounds the handlers running at the same time; further
 	// complete requests wait for a worker (and are answered WORKING to a
-	// ping meanwhile). Zero means 8.
+	// ping meanwhile) until HandlerTimeout: then they are rejected with
+	// StatusServerTooBusy. Zero means 8.
 	Workers int
 	// ResponseTTL is how long a response is kept to answer a
 	// retransmitted request. Zero means 30 s.
 	ResponseTTL time.Duration
-	// HandlerTimeout bounds one handler call. Zero means 30 s.
+	// HandlerTimeout bounds one call from when its request is complete:
+	// its wait for a worker and its handler, whose context ends then. A
+	// CL-RPC cancel of the client ends the context too, and a call still
+	// waiting for a worker is answered with a FAULT (StatusFaultCancel)
+	// without running. Zero means 30 s.
 	HandlerTimeout time.Duration
 	// Logger receives diagnostics. nil logs nothing.
 	Logger profinet.Logger
@@ -526,7 +532,13 @@ ServerOptions configure a [Server](#type-server).
 
 ```go
 type ServerStats struct {
+	// Busy counts the calls rejected with StatusServerTooBusy: no state
+	// free for a new activity, a newer call on an activity whose call
+	// still executes, or no worker free within HandlerTimeout.
 	Requests, Retransmits, Malformed, Rejected, Busy uint64
+	// Cancelled counts the calls the client cancelled (CL-RPC cancel)
+	// while they waited for a worker or ran; one that waited never ran.
+	Cancelled uint64
 	// HandlerFailures counts the calls whose handler panicked or ended
 	// its goroutine (runtime.Goexit); each was answered with a FAULT.
 	HandlerFailures uint64

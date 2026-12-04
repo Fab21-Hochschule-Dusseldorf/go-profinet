@@ -21,9 +21,12 @@ import (
 // logged. The device wraps only a Handler the application configured.
 //
 // Each method runs through the device's Exec, which accounts for it: a
-// device goroutine stops waiting for it when the device closes (and, for
-// AlarmAck and PrmEnd, when the AR's abort is admitted), and the method is
-// then counted as abandoned until it returns.
+// device goroutine stops waiting for it when the device closes (for
+// AlarmAck and PrmEnd also when the AR's abort is admitted, for
+// ReadRecord and WriteRecord when the request's context ends), and the
+// method is then counted as abandoned until it returns. ReadRecord and
+// WriteRecord keep their request's reservation (serve.go) until they
+// return.
 type guardedHandler struct {
 	h   Handler
 	log profinet.Logger
@@ -49,7 +52,7 @@ type record struct {
 }
 
 func (g guardedHandler) ReadRecord(ctx context.Context, r RecordRequest) ([]byte, error) {
-	res, gerr := guard.Do(g.x, nil, func() record {
+	res, gerr := guard.DoFor(ctx, g.x, ctx.Done(), func() record {
 		b, err := g.h.ReadRecord(ctx, r)
 		return record{b, err}
 	})
@@ -61,7 +64,7 @@ func (g guardedHandler) ReadRecord(ctx context.Context, r RecordRequest) ([]byte
 }
 
 func (g guardedHandler) WriteRecord(ctx context.Context, r RecordRequest, data []byte) error {
-	err, gerr := guard.Do(g.x, nil, func() error { return g.h.WriteRecord(ctx, r, data) })
+	err, gerr := guard.DoFor(ctx, g.x, ctx.Done(), func() error { return g.h.WriteRecord(ctx, r, data) })
 	if gerr != nil {
 		g.failed("WriteRecord", gerr)
 		return fmt.Errorf("%w (%w)", RecordError(pnio.RWWriteError, 0), gerr)

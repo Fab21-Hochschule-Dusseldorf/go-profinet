@@ -100,8 +100,10 @@ type SubmoduleRef struct {
 }
 
 // ErrLateDecision is the error of a decision that allowed after its
-// context ended or after the AR it was asked for closed: the operation
-// does not start.
+// context ended or after the AR it was asked for closed, or that had not
+// returned when its context ended: the operation does not start. A
+// decision that had not returned goes on running, counted in
+// Stats().Callbacks as abandoned until it returns.
 var ErrLateDecision = errors.New("device: decision returned after its deadline or the end of its AR")
 
 // ErrDecisionFailed is wrapped by the refusal of a decision that panicked
@@ -180,6 +182,14 @@ type Stats struct {
 	// those it stopped waiting for (abandoned): when the AR they ran for
 	// was aborted or when the device closed.
 	Callbacks profinet.CallbackStats
+	// Busy counts the RPC requests refused at once because every
+	// reservation for application code was taken. When the application
+	// configured a Handler, Authorize, Events, Store or Metrics, at most 6
+	// of the RPC server's 8 workers serve a Connect, Control, Read or
+	// Write at a time, one source (an IPv4 address or an IPv6 /64) one of
+	// them, and a reservation is held until the request's callbacks
+	// return, abandoned ones included; a Release is always served.
+	Busy uint64
 }
 
 // ARStats are the cyclic counters of one IOCAR.
@@ -196,7 +206,7 @@ type ARStats struct {
 
 // Stats returns the device's counters.
 func (d *Device) Stats() Stats {
-	s := Stats{Callbacks: d.exec.Stats()}
+	s := Stats{Callbacks: d.exec.Stats(), Busy: d.busy.Load()}
 	d.mu.Lock()
 	r := d.dcpR
 	ars := make([]*ar, 0, len(d.ars))
@@ -267,11 +277,16 @@ func (d *Device) authorize(ctx context.Context, a *ar, r Request) error {
 	if f == nil {
 		return nil
 	}
-	err, gerr := guard.Do(d.exec, nil, func() error { return f(ctx, r) })
-	if gerr != nil {
+	// The worker stops waiting when the context ends; the decision keeps
+	// the request's reservation (serve.go) until it returns.
+	err, gerr := guard.DoFor(ctx, d.exec, ctx.Done(), func() error { return f(ctx, r) })
+	switch {
+	case gerr != nil && abandoned(gerr) && ctx.Err() != nil:
+		err = fmt.Errorf("%w: %w", ErrLateDecision, gerr)
+	case gerr != nil:
 		logx.Log(ctx, d.log, logx.Warn, "device: decision failed", "op", r.Op, "source", r.Source, "error", gerr)
 		err = fmt.Errorf("%w: %w", ErrDecisionFailed, gerr)
-	} else if err == nil && (ctx.Err() != nil || a != nil && a.currentState() == ARStateClosed) {
+	case err == nil && (ctx.Err() != nil || a != nil && a.currentState() == ARStateClosed):
 		err = ErrLateDecision
 	}
 	return err

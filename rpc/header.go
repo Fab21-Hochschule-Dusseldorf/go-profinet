@@ -85,6 +85,7 @@ const (
 	StatusServerTooBusy  uint32 = 0x1C010014 // nca_server_too_busy
 	StatusUnsupportedTyp uint32 = 0x1C010017 // nca_unsupported_type
 	StatusFaultUnspec    uint32 = 0x1C000012 // nca_s_fault_unspec
+	StatusFaultCancel    uint32 = 0x1C00000D // nca_s_fault_cancel
 )
 
 // Header is the header of a CL packet. The UUIDs are in canonical order;
@@ -215,6 +216,8 @@ func (f *Fault) Error() string {
 		name = " (server too busy)"
 	case StatusFaultUnspec:
 		name = " (unspecified fault)"
+	case StatusFaultCancel:
+		name = " (call cancelled)"
 	}
 	return fmt.Sprintf("rpc: %s 0x%08X%s", kind, f.Status, name)
 }

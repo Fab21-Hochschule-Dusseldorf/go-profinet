@@ -36,7 +36,10 @@ type RecordRequest struct {
 // [NopHandler] to implement only some of them.
 //
 // The goroutines: ReadRecord and WriteRecord run on the workers of the
-// RPC server, several at a time for different controllers; PrmEnd on a
+// RPC server, several at a time for different controllers (at most 6 of
+// its 8 workers serve requests that run application code, one of them
+// per source address; further ones are refused at once with "resource
+// busy" or CMRPC "out of memory", see Stats.Busy); PrmEnd on a
 // goroutine of its own; StateChanged on the goroutine that reports the
 // transitions of the AR; AlarmAck on the alarm goroutine of the AR;
 // Signal, ResetToFactory, NameChanged and IPChanged on the goroutine of
@@ -45,14 +48,19 @@ type RecordRequest struct {
 // requests the abort, and Close, which stops waiting for the method it is
 // called from after Config.CloseTimeout.
 //
-// The device goroutine waits for a method until it returns, with two
+// The device goroutine waits for a method until it returns, with three
 // exceptions: when the AR's abort is admitted, the alarm goroutine stops
 // waiting for AlarmAck and the PrmEnd goroutine for PrmEnd (as it does
-// when PrmEnd's context ends); and Close stops waiting for every method
-// at its bound. Such a method is abandoned: it goes on running, counted
-// in Stats().Callbacks until it returns, and what it returns is
-// discarded. No further call of the AR (or, after Close, of the device)
-// starts.
+// when PrmEnd's context ends); the RPC worker stops waiting for
+// ReadRecord and WriteRecord when their context ends (the request's
+// deadline, 30 s, or the controller's cancel) and answers "read error"
+// or "write error"; and Close stops waiting for every method at its
+// bound. Such a method is abandoned: it goes on running, counted in
+// Stats().Callbacks until it returns, and what it returns is discarded
+// (a WriteRecord abandoned that way may still store the data). No
+// further call of the AR (or, after Close, of the device) starts. An
+// abandoned ReadRecord or WriteRecord keeps its request's place among the
+// 6 until it returns.
 //
 // Each method of a configured Handler runs on a goroutine of its own while
 // the device goroutine waits for it, so that a method that panics or ends
