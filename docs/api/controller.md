@@ -411,6 +411,8 @@ Reparameterize writes parameters to the device while its AR runs: a PrmBegin, th
 
 It returns profinet.ErrInvalidState unless the device is running. A PrmBegin refused for the device's state (it is completing the ApplicationReady of its startup) is sent again for up to a second. When a step fails the AR is left as the device keeps it (a device that refused PrmBegin still runs with its old parameters); a device that sends no ApplicationReady makes it fail with profinet.ErrTimeout and aborts the AR (profinet.ErrAborted when the AR ends first), which then reconnects.
 
+The allow-list (Config.Allowed) is asked about every step before the first is sent, and before Reparameterize waits for one in progress: a refusal is reported to Allowlist.Refused with no lock of the device held, so Refused may call Reparameterize, and one that blocks holds no other re-parameterization.
+
 #### func (Device) SetOutput
 
 ```go
