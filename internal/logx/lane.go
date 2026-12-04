@@ -26,8 +26,10 @@ type Lane struct {
 	closed  bool
 	q       chan laneEntry
 	abandon chan struct{}
-	done    chan struct{}
-	dropped atomic.Uint64
+	// abandonOnce closes abandon.
+	abandonOnce sync.Once
+	done        chan struct{}
+	dropped     atomic.Uint64
 }
 
 // laneEntry is one entry: a printf line, a request entry (ctx set) or a
@@ -163,25 +165,18 @@ func (l *Lane) Close(bound time.Duration) bool {
 		close(l.q)
 	}
 	l.mu.Unlock()
-	select {
-	case <-l.done:
-		return true
-	default:
-	}
 	t := time.NewTimer(bound)
 	defer t.Stop()
 	select {
 	case <-l.done:
-		return true
 	case <-t.C:
 	}
-	l.mu.Lock()
 	select {
-	case <-l.abandon:
+	case <-l.done:
+		return true
 	default:
-		close(l.abandon)
 	}
-	l.mu.Unlock()
+	l.abandonOnce.Do(func() { close(l.abandon) })
 	return false
 }
 
