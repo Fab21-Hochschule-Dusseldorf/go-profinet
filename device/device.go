@@ -26,6 +26,7 @@ import (
 	"github.com/otfabric/go-profinet/alarm"
 	"github.com/otfabric/go-profinet/dcp"
 	"github.com/otfabric/go-profinet/internal/guard"
+	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/l2"
 	"github.com/otfabric/go-profinet/l2/bridge"
 	"github.com/otfabric/go-profinet/lldp"
@@ -165,7 +166,8 @@ type Config struct {
 	// with ListenPacket) with MIB-II and the LLDP-MIB. nil, the
 	// default, runs none.
 	SNMP *SNMPConfig
-	// Logger receives diagnostics. nil logs nothing.
+	// Logger receives diagnostics, on a goroutine of the component
+	// through a bounded queue (profinet.Logger). nil logs nothing.
 	Logger profinet.Logger
 	// Metrics receives the AR state changes, connects, aborts, record
 	// requests and alarms of the device. nil collects nothing.
@@ -183,8 +185,10 @@ type ioData struct {
 
 // Device is a PROFINET IO-Device. Its methods are safe for concurrent use.
 type Device struct {
-	cfg     Config
-	log     profinet.Logger
+	cfg Config
+	log profinet.Logger
+	// lane delivers the log entries to Config.Logger; nil without one.
+	lane    *logx.Lane
 	met     profinet.Metrics
 	model   *model.Device
 	apis    []uint32 // of the plugged submodules (model.APIs)
@@ -373,8 +377,14 @@ func New(cfg Config) (*Device, error) {
 		cfg.Model.Capabilities.MaxARs = 2
 	}
 	log := cfg.Logger
-	if log == nil {
+	var lane *logx.Lane
+	if log == nil || log == profinet.NopLogger() {
 		log = profinet.NopLogger()
+	} else {
+		// The device's goroutines never wait for the Logger: its entries
+		// reach it through a lane, on a goroutine of their own.
+		lane = logx.NewLane()
+		log = lane.Logger(log)
 	}
 	// The application's callbacks run guarded: one that panics or ends its
 	// goroutine does not end the device's goroutine that called it
@@ -394,6 +404,7 @@ func New(cfg Config) (*Device, error) {
 		cfg:        cfg,
 		rpcPort:    rpcPort,
 		log:        log,
+		lane:       lane,
 		met:        met,
 		model:      cfg.Model,
 		apis:       cfg.Model.APIs(),
@@ -447,6 +458,7 @@ func New(cfg Config) (*Device, error) {
 	if cfg.Store != nil {
 		if err := checkStoreKey(d.storeKey); err != nil {
 			cancel()
+			d.closeLane()
 			return nil, err
 		}
 		d.loadState()
@@ -585,7 +597,20 @@ func (d *Device) Close() error {
 	if d.sched != nil {
 		d.sched.Close()
 	}
+	d.closeLane()
 	return nil
+}
+
+// laneCloseTimeout is how long Close waits for the Logger to take the
+// entries still queued.
+const laneCloseTimeout = time.Second
+
+// closeLane delivers the log entries queued, waiting for the Logger at most
+// laneCloseTimeout.
+func (d *Device) closeLane() {
+	if d.lane != nil {
+		d.lane.Close(laneCloseTimeout)
+	}
 }
 
 // ObjectUUID returns the device's PNIO object UUID.

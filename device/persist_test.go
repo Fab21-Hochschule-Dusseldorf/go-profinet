@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/dcp"
+	"github.com/otfabric/go-profinet/internal/leakcheck"
 	"github.com/otfabric/go-profinet/pnio"
 	"github.com/otfabric/go-profinet/store"
 )
@@ -188,6 +190,14 @@ func TestPersistLoad(t *testing.T) {
 	nd := newNet(t).node("192.168.0.9")
 	if _, err := New(Config{Model: testModel(), Mux: nd.mux, Store: store.NewMemory(), StoreKey: "Bad Key"}); !errors.Is(err, profinet.ErrInvalidConfig) {
 		t.Fatalf("bad key: %v", err)
+	}
+	// With a Logger: its lane stops too.
+	before := leakcheck.Snapshot()
+	if _, err := New(Config{Model: testModel(), Mux: nd.mux, Store: store.NewMemory(), StoreKey: "Bad Key", Logger: profinet.NewStdLogger(nil)}); !errors.Is(err, profinet.ErrInvalidConfig) {
+		t.Fatalf("bad key: %v", err)
+	}
+	if left := leakcheck.Wait(before, 5*time.Second); len(left) != 0 {
+		t.Fatalf("leaked:\n%s", leakcheck.Report(left))
 	}
 }
 

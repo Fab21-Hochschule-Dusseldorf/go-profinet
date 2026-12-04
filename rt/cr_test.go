@@ -248,6 +248,60 @@ func TestConsumerHandle(t *testing.T) {
 	}
 }
 
+// TestConsumerUpdateOutsideTheLock (C1): while onUpdate runs, the
+// consumer's lock is free: the watchdog's Check, Read and Stats return,
+// and onUpdate may call them itself.
+func TestConsumerUpdateOutsideTheLock(t *testing.T) {
+	c := NewConsumer(ConsumerConfig{FrameID: 0xC001, DataLength: 4, Src: macA, Watchdog: time.Second})
+	entered, release := make(chan []byte, 1), make(chan struct{})
+	c.OnUpdate(func(d []byte, _ DataStatus) {
+		c.Read(func([]byte, DataStatus) {})
+		entered <- append([]byte(nil), d...)
+		<-release
+	})
+	now := time.Now()
+	handled := make(chan struct{})
+	go func() {
+		c.Handle(rxFrame(t, macA, 0xC001, hx("01020304"), 1, DefaultDataStatus), now)
+		close(handled)
+	}()
+	if d := <-entered; !bytes.Equal(d, hx("01020304")) {
+		t.Fatalf("onUpdate got %x", d)
+	}
+	if !c.Check(now.Add(2 * time.Second)) {
+		t.Fatal("Check while onUpdate runs: not expired")
+	}
+	if s := c.Stats(); s.Received != 1 || s.Expired != 1 {
+		t.Fatalf("stats while onUpdate runs %+v", s)
+	}
+	close(release)
+	<-handled
+}
+
+// TestConsumerHandleAllocs (C12): accepting a frame and handing its C_SDU
+// to onUpdate allocates nothing.
+func TestConsumerHandleAllocs(t *testing.T) {
+	c := NewConsumer(ConsumerConfig{FrameID: 0xC001, DataLength: MaxDataLength, Src: macA, Watchdog: time.Second})
+	var sum byte
+	c.OnUpdate(func(d []byte, _ DataStatus) { sum += d[0] })
+	data := make([]byte, MaxDataLength)
+	frames := make([]*ethernet.Frame, 101)
+	for i := range frames {
+		frames[i] = rxFrame(t, macA, 0xC001, data, uint16(i+1), DefaultDataStatus)
+	}
+	now := time.Now()
+	i := 0
+	if n := testing.AllocsPerRun(100, func() {
+		c.Handle(frames[i], now)
+		i++
+	}); n != 0 {
+		t.Fatalf("Handle allocates %.1f times", n)
+	}
+	if s := c.Stats(); s.Received != 101 {
+		t.Fatalf("stats %+v", s)
+	}
+}
+
 func TestConsumerWatchdog(t *testing.T) {
 	start := time.Now()
 	c := NewConsumer(ConsumerConfig{FrameID: 0xC001, DataLength: 4, Watchdog: 100 * time.Millisecond, StartupGrace: 500 * time.Millisecond})

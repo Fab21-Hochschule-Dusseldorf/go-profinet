@@ -80,6 +80,8 @@ type ar struct {
 	// peerAborted is set when the controller ended the AR with an ERR
 	// PDU; the device answers it with its own (see abort).
 	peerAborted bool
+	// peerStatus is the status of the controller's ERR PDU.
+	peerStatus pnio.Status
 	// alarmSeq is the next AlarmSpecifier sequence number of each
 	// priority (index 1 high): every alarm protocol machine counts its
 	// own, as p-net and a CPU 1515-2 PN do in the recorded traffic
@@ -152,17 +154,20 @@ func (a *ar) transition(to ARState) error {
 	}
 	a.state = to
 	a.events = append(a.events, stateEvent{info: a.infoLocked(), from: from, to: to})
-	a.d.log.Debugf("device: AR %s: %s → %s", a.uuid, from, to)
 	if a.notifying {
 		// Another goroutine is reporting transitions: it reports this one
 		// after those before it.
 		a.mu.Unlock()
+		a.d.log.Debugf("device: AR %s: %s → %s", a.uuid, from, to)
 		return nil
 	}
 	// Report the transitions one at a time and in their order, without
 	// holding the lock: a handler may call into the device, even cause
 	// the next transition, which is then queued and reported after this.
 	a.notifying = true
+	a.mu.Unlock()
+	a.d.log.Debugf("device: AR %s: %s → %s", a.uuid, from, to)
+	a.mu.Lock()
 	for len(a.events) > 0 {
 		ev := a.events[0]
 		a.events = a.events[1:]
@@ -770,9 +775,10 @@ func (d *Device) openAlarms(a *ar, req *pnio.AlarmCRBlockReq) error {
 		Retries:   int(req.RTARetries),
 		OnData:    func(b []byte) { d.alarmData(a, b) },
 		OnErr: func(st pnio.Status) {
-			d.log.Infof("device: AR %s aborted by the controller: %s", a.uuid, st)
+			// On the alarm manager's goroutine: the abort logs the status.
 			a.mu.Lock()
 			a.peerAborted = true
+			a.peerStatus = st
 			a.mu.Unlock()
 			d.goAbort(a, pnio.AbortReason(st.Code2), false)
 		},
@@ -819,8 +825,8 @@ func (d *Device) startCyclic(a *ar, in, out *pnio.IOCRBlockReq, outID uint16) {
 	ctx := d.ctx
 	a.provTask = d.sched.Add(a.cycle, func(time.Time) { a.provider.Tick(ctx) })
 	a.wdTask = d.sched.Add(outCycle, func(now time.Time) {
+		// On the scheduler: the abort logs the reason.
 		if a.consumer.Check(now) {
-			d.log.Warnf("device: AR %s: output data hold time expired", a.uuid)
 			d.goAbort(a, pnio.AbortConsumerDHT, true)
 		}
 	})
@@ -959,8 +965,11 @@ func (d *Device) abort(a *ar, reason pnio.AbortReason, notify bool) {
 		close(ch)
 	}
 	a.ackWait = map[ackKey]chan pnio.AlarmAck{}
-	peer := a.peerAborted
+	peer, peerStatus := a.peerAborted, a.peerStatus
 	a.mu.Unlock()
+	if peer {
+		d.log.Infof("device: AR %s aborted by the controller: %s", a.uuid, peerStatus)
+	}
 	if reason != 0 {
 		d.met.OnAbort(a.ctrlName, fmt.Errorf("device: AR %s: %w: %s", a.uuid, profinet.ErrAborted, reason))
 	}

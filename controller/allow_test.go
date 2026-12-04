@@ -16,6 +16,7 @@ import (
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/dcp"
 	"github.com/otfabric/go-profinet/device"
+	"github.com/otfabric/go-profinet/internal/leakcheck"
 	"github.com/otfabric/go-profinet/model"
 	"github.com/otfabric/go-profinet/pnio"
 	"github.com/otfabric/go-profinet/rpc"
@@ -123,6 +124,19 @@ func TestAllowlistConfig(t *testing.T) {
 	_, err := New(Config{Mux: nd.mux, ListenPacket: nd.stack.ListenPacket, Allowed: &Allowlist{}, DCP: dcp.ClientOptions{Allowed: &dcp.SetAllowlist{}}})
 	if !errors.Is(err, profinet.ErrInvalidConfig) {
 		t.Fatalf("both allow-lists: %v", err)
+	}
+	// With a Logger: its lane stops too.
+	before := leakcheck.Snapshot()
+	lg := profinet.NewStdLogger(nil)
+	if _, err := New(Config{Mux: nd.mux, ListenPacket: nd.stack.ListenPacket, Allowed: bad[0], Logger: lg}); !errors.Is(err, profinet.ErrInvalidConfig) {
+		t.Fatalf("New: %v", err)
+	}
+	_, err = New(Config{Mux: nd.mux, ListenPacket: nd.stack.ListenPacket, Allowed: &Allowlist{}, DCP: dcp.ClientOptions{Allowed: &dcp.SetAllowlist{}}, Logger: lg})
+	if !errors.Is(err, profinet.ErrInvalidConfig) {
+		t.Fatalf("both allow-lists: %v", err)
+	}
+	if left := leakcheck.Wait(before, 5*time.Second); len(left) != 0 {
+		t.Fatalf("leaked:\n%s", leakcheck.Report(left))
 	}
 }
 

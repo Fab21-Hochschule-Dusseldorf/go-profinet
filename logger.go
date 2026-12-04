@@ -13,8 +13,11 @@ import (
 // Logger is the logging interface accepted by controllers, devices and the protocol engines.
 // Implement it to integrate any logging library.
 //
-// Logging is silent by default. Methods are invoked synchronously on the
-// protocol path and must not block.
+// Logging is silent by default. A controller and a device call the Logger
+// on a goroutine of their own, through a bounded queue: an entry that
+// does not fit is dropped and the count is logged before the next entry
+// (OBSERVABILITY.md). Components used on their own call it on the
+// protocol path, so there its methods must not block.
 type Logger interface {
 	Debugf(format string, args ...any)
 	Infof(format string, args ...any)
@@ -161,6 +164,8 @@ func (s *slogLogger) ErrorContext(ctx context.Context, msg string, kv ...any) {
 	s.l.ErrorContext(ctx, msg, kv...)
 }
 
-// DebugEnabled reports whether the handler takes debug entries. The library
-// uses it to skip building per-frame entries nobody will see.
+// DebugEnabled reports whether the handler takes debug entries. A device
+// and a controller keep its answer and skip debug entries, without
+// building them, while it is false; they ask again after each entry they
+// deliver.
 func (s *slogLogger) DebugEnabled() bool { return s.h.Enabled(context.Background(), slog.LevelDebug) }

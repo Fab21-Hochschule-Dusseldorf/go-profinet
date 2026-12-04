@@ -26,6 +26,7 @@ import (
 	"github.com/otfabric/go-profinet/alarm"
 	"github.com/otfabric/go-profinet/dcp"
 	"github.com/otfabric/go-profinet/internal/guard"
+	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/l2"
 	"github.com/otfabric/go-profinet/pnio"
 	"github.com/otfabric/go-profinet/rpc"
@@ -59,7 +60,8 @@ type Config struct {
 	// connected starts its connection at once, with the MAC and IP
 	// address from the Hello and without an Identify.
 	IgnoreHello bool
-	// Logger receives diagnostics. nil logs nothing.
+	// Logger receives diagnostics, on a goroutine of the component
+	// through a bounded queue (profinet.Logger). nil logs nothing.
 	Logger profinet.Logger
 	// Metrics receives the state changes, connects, aborts, record
 	// accesses, alarms and retries of every device. nil collects nothing.
@@ -76,8 +78,10 @@ type Config struct {
 
 // Controller is a PROFINET IO-Controller. It is safe for concurrent use.
 type Controller struct {
-	cfg    Config
-	log    profinet.Logger
+	cfg Config
+	log profinet.Logger
+	// lane delivers the log entries to Config.Logger; nil without one.
+	lane   *logx.Lane
 	met    profinet.Metrics
 	allow  *allow
 	object rpc.UUID
@@ -142,19 +146,33 @@ func New(cfg Config) (*Controller, error) {
 		// The vendor ID range PI reserves for testing and development.
 		cfg.VendorID, cfg.DeviceID = 0xF000, 0x0001
 	}
-	log := cfg.Logger
-	if log == nil {
-		log = profinet.NopLogger()
+	// The controller's goroutines never wait for a Logger: the entries
+	// reach Logger and DCP.Logger through a lane, on a goroutine of its
+	// own.
+	var lane *logx.Lane
+	laned := func(l profinet.Logger) profinet.Logger {
+		if l == nil || l == profinet.NopLogger() {
+			return profinet.NopLogger()
+		}
+		if lane == nil {
+			lane = logx.NewLane()
+		}
+		return lane.Logger(l)
 	}
+	log := laned(cfg.Logger)
 	if cfg.DCP.Logger == nil {
 		cfg.DCP.Logger = log
+	} else {
+		cfg.DCP.Logger = laned(cfg.DCP.Logger)
 	}
 	allowed, err := newAllow(cfg.Allowed, log)
 	if err != nil {
+		closeLane(lane)
 		return nil, err
 	}
 	if cfg.Allowed != nil {
 		if cfg.DCP.Allowed != nil {
+			closeLane(lane)
 			return nil, fmt.Errorf("controller: %w: both Allowed and DCP.Allowed are set", profinet.ErrInvalidConfig)
 		}
 		cfg.DCP.Allowed = cfg.Allowed.dcpAllowlist()
@@ -170,6 +188,7 @@ func New(cfg Config) (*Controller, error) {
 		cfg:     cfg,
 		rpcPort: rpcPort,
 		log:     log,
+		lane:    lane,
 		met:     met,
 		allow:   allowed,
 		object:  pnio.ObjectUUID(cfg.Instance, cfg.DeviceID, cfg.VendorID),
@@ -313,6 +332,7 @@ func (c *Controller) Close() error {
 	if c.sched != nil {
 		c.sched.Close()
 	}
+	closeLane(c.lane)
 	return nil
 }
 
@@ -393,4 +413,16 @@ func (c *Controller) serveRPC(_ context.Context, req *rpc.Request) ([]byte, erro
 	}
 	resp := cb.Response()
 	return pnio.AppendNDRResponse(nil, o, pnio.Status{}, argsMax, resp.Append(nil)), nil
+}
+
+// laneCloseTimeout is how long Close waits for the Logger to take the
+// entries still queued.
+const laneCloseTimeout = time.Second
+
+// closeLane delivers the log entries queued, waiting for the Logger at
+// most laneCloseTimeout.
+func closeLane(l *logx.Lane) {
+	if l != nil {
+		l.Close(laneCloseTimeout)
+	}
 }

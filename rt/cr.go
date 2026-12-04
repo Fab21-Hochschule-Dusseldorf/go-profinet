@@ -157,6 +157,11 @@ type ConsumerStats struct {
 type Consumer struct {
 	cfg ConsumerConfig
 
+	// hmu serializes Handle: its scratch copy of the C_SDU is handed to
+	// onUpdate outside mu.
+	hmu     sync.Mutex
+	scratch []byte
+
 	mu       sync.Mutex
 	data     []byte
 	status   DataStatus
@@ -173,15 +178,17 @@ type Consumer struct {
 // NewConsumer returns a consumer. Its startup grace starts now; the data
 // hold watchdog with the first frame.
 func NewConsumer(cfg ConsumerConfig) *Consumer {
-	return &Consumer{cfg: cfg, data: make([]byte, cfg.DataLength), lastRx: time.Now()}
+	return &Consumer{cfg: cfg, data: make([]byte, cfg.DataLength), scratch: make([]byte, cfg.DataLength), lastRx: time.Now()}
 }
 
 // FrameID returns the FrameID the consumer receives.
 func (c *Consumer) FrameID() uint16 { return c.cfg.FrameID }
 
-// OnUpdate registers a function called, on the receiving goroutine and
-// under the consumer's lock, with every accepted C_SDU. It must not block
-// or retain the slice.
+// OnUpdate registers a function called, on the receiving goroutine, with
+// every accepted C_SDU and its DataStatus, one call at a time, in the
+// order of the frames. It is called without the consumer's lock, with a
+// copy that is valid until it returns: it may call the consumer's other
+// methods, and it must not block or retain the slice.
 func (c *Consumer) OnUpdate(fn func(cSDU []byte, s DataStatus)) {
 	c.mu.Lock()
 	c.onUpdate = fn
@@ -197,20 +204,34 @@ func (c *Consumer) SetSource(src ethernet.MAC) {
 
 // Handle processes one received frame.
 func (c *Consumer) Handle(f *ethernet.Frame, now time.Time) {
+	c.hmu.Lock()
+	defer c.hmu.Unlock()
+	fn, st, ok := c.accept(f, now)
+	if ok && fn != nil {
+		// Without the lock: the watchdog's Check, which the scheduler
+		// calls, never waits for onUpdate.
+		fn(c.scratch, st)
+	}
+}
+
+// accept takes the frame under the consumer's lock and, when it is
+// accepted, copies the C_SDU into the scratch buffer for onUpdate; c.hmu
+// held.
+func (c *Consumer) accept(f *ethernet.Frame, now time.Time) (func([]byte, DataStatus), DataStatus, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.cfg.Src.IsZero() && f.Src != c.cfg.Src {
 		c.wrongSrc.Add(1)
-		return
+		return nil, 0, false
 	}
 	fr, err := Decode(f.Payload, int(c.cfg.DataLength))
 	if err != nil || fr.FrameID != c.cfg.FrameID {
 		c.malformed.Add(1)
-		return
+		return nil, 0, false
 	}
 	if c.have && !CounterNewer(fr.CycleCounter, c.counter) {
 		c.stale.Add(1)
-		return
+		return nil, 0, false
 	}
 	if fr.DataStatus&IgnoreDataStatus == 0 {
 		copy(c.data, fr.Data)
@@ -222,8 +243,9 @@ func (c *Consumer) Handle(f *ethernet.Frame, now time.Time) {
 	c.expired = false
 	c.received.Add(1)
 	if c.onUpdate != nil {
-		c.onUpdate(c.data, c.status)
+		copy(c.scratch, c.data)
 	}
+	return c.onUpdate, c.status, true
 }
 
 // Check reports whether the watchdog expired at now. It returns true once

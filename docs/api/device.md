@@ -289,7 +289,8 @@ type Config struct {
 	// with ListenPacket) with MIB-II and the LLDP-MIB. nil, the
 	// default, runs none.
 	SNMP *SNMPConfig
-	// Logger receives diagnostics. nil logs nothing.
+	// Logger receives diagnostics, on a goroutine of the component
+	// through a bounded queue (profinet.Logger). nil logs nothing.
 	Logger profinet.Logger
 	// Metrics receives the AR state changes, connects, aborts, record
 	// requests and alarms of the device. nil collects nothing.
@@ -303,6 +304,8 @@ Config configures a [Device](#type-device).
 
 ```go
 type Device struct {
+
+	// lane delivers the log entries to Config.Logger; nil without one.
 
 	// of the plugged submodules (model.APIs)
 
