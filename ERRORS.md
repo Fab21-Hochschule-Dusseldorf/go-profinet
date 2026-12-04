@@ -68,12 +68,19 @@ stays local ([SECURITY.md](SECURITY.md#decision-points-of-the-application)).
 
 A decision that panics or calls `runtime.Goexit` refuses with
 `device.ErrDecisionFailed` (wrapped) on the device and the default BlockError
-on DCP; one that allows after its context ended or its AR closed refuses
-with `device.ErrLateDecision`. `device.Event.Err` carries the error the
-device refused with. A `Handler` method that panics or calls
-`runtime.Goexit` answers a Read "read error" (0xA0) and a Write "write
-error" (0xA1), aborts the AR from `PrmEnd` (reason `AbortUser`) and refuses
-a ResetToFactory with "SET not possible by local reasons".
+on DCP; one that allows after its context ended or its AR closed, or that
+has not returned when its context ends, refuses with
+`device.ErrLateDecision` (wrapped). `device.Event.Err` carries the error
+the device refused with. A `Handler` method that panics or calls
+`runtime.Goexit`, and a `ReadRecord` or `WriteRecord` that has not
+returned when its request's context ends, answer a Read "read error"
+(0xA0) and a Write "write error" (0xA1); a failing `PrmEnd` aborts the AR
+(reason `AbortUser`) and a failing ResetToFactory is refused with "SET not
+possible by local reasons". A request the device cannot give a
+reservation for application code (6 in all, one per source address) is
+refused before any decision: a Read
+or Write with "resource busy" (PNIORW 0xC2), a Connect or Control with
+CMRPC "out of memory" (0x08); both match `ErrResourceExhausted`.
 
 Three sentinels belong to a single package:
 

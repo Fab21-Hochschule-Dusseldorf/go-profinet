@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/otfabric/go-profinet"
+	"github.com/otfabric/go-profinet/internal/guard"
 	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/pnio"
 	"github.com/otfabric/go-profinet/rpc"
@@ -34,6 +36,15 @@ func (d *Device) serveRPC(ctx context.Context, req *rpc.Request) ([]byte, error)
 	op := pnio.OpNum(req.Header.OpNum)
 	if err != nil {
 		return d.statusResponse(o, op, err, argsMax), nil
+	}
+	if d.appCode && runsApplication(op) {
+		r := d.budget.Reserve(sourcePrefix(req.Addr))
+		if r == nil {
+			d.busy.Add(1)
+			return pnio.AppendNDRResponse(nil, o, busyStatus(op), argsMax, nil), nil
+		}
+		defer r.Release()
+		ctx = guard.WithReservation(ctx, r)
 	}
 	switch op {
 	case pnio.OpConnect:
@@ -65,6 +76,60 @@ func (d *Device) serveRPC(ctx context.Context, req *rpc.Request) ([]byte, error)
 		return pnio.AppendNDRResponse(nil, o, st, argsMax, out), nil
 	default:
 		return nil, &rpc.Fault{Reject: true, Status: rpc.StatusOpRangeError}
+	}
+}
+
+// runsApplication reports whether a call of op may run application code
+// on its RPC worker (Config.Authorize, the Handler's record and state
+// methods, Config.Events, Config.Store): a Connect, Control, Read or
+// Write. A Release runs none: its abort runs on the AR's teardown
+// goroutine.
+func runsApplication(op pnio.OpNum) bool {
+	switch op {
+	case pnio.OpConnect, pnio.OpControl, pnio.OpRead, pnio.OpReadImplicit, pnio.OpWrite:
+		return true
+	default:
+		return false
+	}
+}
+
+// sourcePrefix is the source an RPC request's reservation counts against:
+// its IPv4 address, or the /64 of its IPv6 address. An address the device
+// cannot read counts against the zero prefix, shared by all such.
+func sourcePrefix(a net.Addr) netip.Prefix {
+	var ip netip.Addr
+	switch a := a.(type) {
+	case *net.UDPAddr:
+		ip, _ = netip.AddrFromSlice(a.IP)
+	default:
+		if ap, err := netip.ParseAddrPort(a.String()); err == nil {
+			ip = ap.Addr()
+		}
+	}
+	ip = ip.Unmap()
+	switch {
+	case ip.Is4():
+		return netip.PrefixFrom(ip, 32)
+	case ip.Is6():
+		p, _ := ip.Prefix(64)
+		return p
+	default:
+		return netip.Prefix{}
+	}
+}
+
+// busyStatus is the answer to a call refused because every reservation
+// for application code is taken: PNIORW "resource busy" for a Read or
+// Write, CMRPC "out of memory" (the resources other than ARs) for a
+// Connect or Control.
+func busyStatus(op pnio.OpNum) pnio.Status {
+	switch op {
+	case pnio.OpRead, pnio.OpReadImplicit:
+		return pnio.RWStatus(false, pnio.RWResourceBusy, 0)
+	case pnio.OpWrite:
+		return pnio.RWStatus(true, pnio.RWResourceBusy, 0)
+	default:
+		return pnio.ServiceStatus(serviceCode(op), pnio.Code1CMRPC, pnio.CMRPCOutOfMemory)
 	}
 }
 

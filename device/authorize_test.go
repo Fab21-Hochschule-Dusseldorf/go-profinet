@@ -419,8 +419,9 @@ func TestAuthorizeLateAllow(t *testing.T) {
 	if len(d.ARs()) != 0 {
 		t.Fatalf("ARs %+v", d.ARs())
 	}
-	// The error of a late decision, for the application's log.
-	if a := (&Device{cfg: Config{Authorize: allowAllAuthorizer}, exec: guard.NewExec()}); a.authorize(canceled(), nil, Request{}) != ErrLateDecision {
+	// The error of a decision asked after its context ended, for the
+	// application's log: it is not asked.
+	if a := (&Device{cfg: Config{Authorize: allowAllAuthorizer}, exec: guard.NewExec()}); !errors.Is(a.authorize(canceled(), nil, Request{}), ErrLateDecision) {
 		t.Fatal("late decision")
 	}
 }

@@ -63,7 +63,7 @@ still running then is abandoned and counted, never joined.
 | `dcp.Responder` | one reader; Identify responses are delayed by the ResponseDelayFactor on timers |
 | `lldp.Agent` | one reader (neighbor table, TTL expiry) and one transmit ticker |
 | `rpc.Client` | one reader of its socket; calls wait on a bounded pool of activities (or on their own `rpc.Activity`) |
-| `rpc.Server` | one reader; complete requests run on at most `Workers` handler goroutines; a response cache answers retransmissions |
+| `rpc.Server` | one reader; complete requests run on at most `Workers` handler goroutines, waiting for one at most `HandlerTimeout`; a client's cancel ends a call's context; a response cache answers retransmissions. A device lets at most 6 of its 8 workers serve requests that run application code, one per source address, and refuses a further one at once |
 | `alarm.Manager` | one reader that routes RTA PDUs to endpoints by reference and priority; each `Endpoint` retransmits on a timer |
 | `rt.Dispatcher` | one reader that routes cyclic frames to consumers by FrameID |
 | `rt.Scheduler` | one goroutine that runs every periodic task (provider transmissions, consumer watchdogs) on deadlines `start + n × period` |

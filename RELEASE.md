@@ -33,18 +33,20 @@ section ending with a `---` line and no `---` line inside a section.
 
 ## Summary
 
-The end of an AR and the shutdown of a device, a controller and a DCP
-responder, for policy 1.8 (CONC-R01, CONC-R02). Each AR has one teardown,
-which every abort request joins; `Device.AbortAR` requests the abort and
-returns, and may be called from every callback. `Close` waits for
-application callbacks only within `CloseTimeout`, then abandons and
-counts them, and may be called from a callback. The Go API is compatible
-(additions only); two behaviours change (Breaking, below;
-[docs/upgrading.md](docs/upgrading.md)).
+The end of an AR, the shutdown of a device, a controller and a DCP
+responder, and the device's RPC workers, for policy 1.8 (CONC-R01,
+CONC-R02). Each AR has one teardown, which every abort request joins;
+`Device.AbortAR` requests the abort and returns, and may be called from
+every callback. `Close` waits for application callbacks only within
+`CloseTimeout`, then abandons and counts them, and may be called from a
+callback. At most 6 of the device's 8 RPC workers serve requests that run
+application code, one per source address; a further one is refused at
+once, and a Release is always served. The Go API is compatible (additions only); four
+behaviours change (Breaking, below; [docs/upgrading.md](docs/upgrading.md)).
 
-Policy 1.8 review of go-profinet: this release **closes PN-1 and PN-6**
-(PN-2 and PN-9 were closed in v0.28.2, PN-10 mitigated). It mitigates
-none of the other findings. **Open:** PN-3, PN-4, PN-5, PN-7, PN-8,
+Policy 1.8 review of go-profinet: this release **closes PN-1, PN-3 and
+PN-6** (PN-2 and PN-9 were closed in v0.28.2, PN-10 mitigated). It
+mitigates none of the other findings. **Open:** PN-4, PN-5, PN-7, PN-8,
 PN-10 (beyond v0.28.2's mitigation), PN-11, PN-12 and PN-13. go-profinet
 is not yet compliant with policy 1.8.
 
@@ -61,6 +63,11 @@ is not yet compliant with policy 1.8.
   `device.Stats.Callbacks`, `dcp.ResponderStats.Callbacks` and
   `controller.Controller.Callbacks()` count the callbacks running and
   those abandoned.
+- **`device.Stats.Busy`**: the RPC requests refused at once because every
+  reservation for application code was taken.
+- **`rpc.ServerStats.Cancelled`** and **`rpc.StatusFaultCancel`**
+  (`nca_s_fault_cancel`): the calls a client cancelled, and the FAULT
+  that answers one cancelled before it ran.
 
 ### Changed
 
@@ -83,6 +90,29 @@ is not yet compliant with policy 1.8.
   own that the component counts; `Close` waits for them at most
   `CloseTimeout` (the DCP responder does not wait) and then abandons them.
 - `Store.Save` receives the device's context, which `Close` cancels.
+- **A budget for application code on the RPC workers (PN-3).** A device
+  whose application configured a `Handler`, `Authorize`, `Events`,
+  `Store` or `Metrics` lets at most 6 of its 8 RPC workers serve requests
+  that may run that code (Connect, Control, Read, ReadImplicit, Write),
+  and one source (an IPv4 address or an IPv6 /64; PROFINET RPC
+  authenticates nobody) holds at most max(1, 6/8) = 1 of them at a time.
+  A request that finds no reservation is refused at once, without running
+  application code: a Read or Write with PNIORW "resource busy" (0xC2), a
+  Connect or Control with CMRPC "out of memory" (0x08, the resources other
+  than ARs); it is counted in `Stats.Busy`. A Release runs no application
+  code and keeps the other two workers. A reservation is held until the
+  request's callbacks have returned, abandoned ones included, so callbacks
+  that never return cannot take more than the 6.
+- **`Authorize`, `ReadRecord` and `WriteRecord` end with their request.**
+  The RPC worker stops waiting for them when the request's context ends
+  (30 s, a Connect's CM activity timeout, or the controller's cancel): a
+  decision is refused with `ErrLateDecision`, a record call answered
+  "read error" or "write error"; the callback is abandoned and counted.
+- **`rpc.Server`**: a complete request waits for a worker at most
+  `HandlerTimeout`, from when it is complete, and is then rejected with
+  `StatusServerTooBusy`; the handler gets what is left of it. A client's
+  CL-RPC cancel ends the call's context; a call still waiting for a worker
+  is answered with a FAULT (`StatusFaultCancel`) and never runs.
 
 ### Fixed
 
@@ -94,6 +124,11 @@ is not yet compliant with policy 1.8.
   `controller.Controller.Close` and `dcp.Responder.Close` waited without a
   bound for application code, and `Close` from a callback waited for
   itself.
+- **PN-3**: application code on the device's RPC workers (`Authorize`,
+  record methods, `StateChanged`, `Events`, `Store.Save`) could hold all
+  8 workers that also serve every controller's Connect, Release and
+  Control; a request that found none waited until `Close`, and a CL-RPC
+  cancel changed nothing.
 
 ### Breaking
 
@@ -105,6 +140,14 @@ None in the API (gorelease: compatible, minor). Behaviour:
   rather than `profinet.ErrNotFound`.
 - `Close` returns after at most `CloseTimeout` while application callbacks
   still run; they are abandoned and counted, and run on until they return.
+- A device with application code refuses a request at once when 6
+  requests already hold reservations for it, where it waited for a
+  worker; `Authorize`, `ReadRecord` and `WriteRecord` are abandoned at
+  their request's deadline (a `WriteRecord` abandoned that way may still
+  store its data).
+- `rpc.ServerOptions.HandlerTimeout` bounds a call from when its request
+  is complete, its wait for a worker included, and a request that waits
+  longer is rejected with `StatusServerTooBusy`.
 
 docs/upgrading.md says what an application changes.
 
@@ -129,6 +172,22 @@ docs/upgrading.md says what an application changes.
   not sent);
   `TestConnectResources` also refuses a Connect when no alarm reference
   is free and checks that its FrameID is given back.
+- `device`: `TestApplicationBudget` (C5: a source holding its share is
+  refused a second request at once while other sources are served; with
+  every reservation held by blocked decisions a Read, Write, PrmBegin and
+  Connect are refused at once with their statuses, and a Release is
+  served),
+  `TestBlockedReadFailsWithinItsDeadline` (C1, C6: an abandoned
+  `ReadRecord` answers "read error" at its deadline and keeps its
+  reservation until it returns; two rounds end with nothing held),
+  `TestNoApplicationCodeNoReservation` (C12: no callbacks, no
+  reservation), `TestSourcePrefix` (an IPv4 address, an IPv6 /64).
+- `internal/guard`: `TestBudget`, `TestCallForHoldsTheReservation` (C6,
+  C11).
+- `rpc`: `TestServerCancel` (C1: a cancel ends a running call's context
+  and answers a queued one with `StatusFaultCancel` without running it),
+  `TestServerWorkerWaitBounded` (C5: no worker within `HandlerTimeout`
+  rejects with `StatusServerTooBusy`).
 - `controller`: `TestCloseFromOnState` (`Device.Close` and
   `Controller.Close`), `TestCloseAbandonsOnAlarm`.
 - `dcp`: `TestCloseAbandonsAPolicyCallback` (`Policy.Authorize`, `Audit`).

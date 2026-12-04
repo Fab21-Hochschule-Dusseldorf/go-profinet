@@ -36,7 +36,7 @@ ErrDecisionFailed is wrapped by the refusal of a decision that panicked or ended
 var ErrLateDecision = errors.New("device: decision returned after its deadline or the end of its AR")
 ```
 
-ErrLateDecision is the error of a decision that allowed after its context ended or after the AR it was asked for closed: the operation does not start.
+ErrLateDecision is the error of a decision that allowed after its context ended or after the AR it was asked for closed, or that had not returned when its context ended: the operation does not start. A decision that had not returned goes on running, counted in Stats().Callbacks as abandoned until it returns.
 
 ## Functions
 
@@ -302,6 +302,10 @@ type Config struct {
 	// abandoned, counted in Stats().Callbacks until they return, and what
 	// they return is discarded. Zero means 5 s.
 	CloseTimeout time.Duration
+
+	// rpcTimeout, when a test set it, replaces the RPC server's
+	// HandlerTimeout.
+
 }
 ```
 
@@ -391,6 +395,11 @@ type Device struct {
 
 	// exec runs the application's callbacks and accounts for them
 	// (guarded.go): Close stops waiting for them at its bound.
+
+	// budget bounds the RPC requests that may run application code at
+	// once (appWorkers); busy counts those refused because it was full.
+	// appCode is set when the application configured code a request can
+	// run; without it no request takes a reservation.
 
 	// connectHook, when a test set it before the first Connect, runs on
 	// the goroutine of a Connect at the stages below.
@@ -687,9 +696,9 @@ type Handler interface {
 
 Handler receives what the device leaves to the application. Every method is called on a device goroutine and should return promptly. Embed [NopHandler](#type-nophandler) to implement only some of them.
 
-The goroutines: ReadRecord and WriteRecord run on the workers of the RPC server, several at a time for different controllers; PrmEnd on a goroutine of its own; StateChanged on the goroutine that reports the transitions of the AR; AlarmAck on the alarm goroutine of the AR; Signal, ResetToFactory, NameChanged and IPChanged on the goroutine of the DCP responder. A method may call the methods of the Device that read or set its data (SetInput, Output, ARs, ...), AbortAR, which only requests the abort, and Close, which stops waiting for the method it is called from after Config.CloseTimeout.
+The goroutines: ReadRecord and WriteRecord run on the workers of the RPC server, several at a time for different controllers (at most 6 of its 8 workers serve requests that run application code, one of them per source address; further ones are refused at once with "resource busy" or CMRPC "out of memory", see Stats.Busy); PrmEnd on a goroutine of its own; StateChanged on the goroutine that reports the transitions of the AR; AlarmAck on the alarm goroutine of the AR; Signal, ResetToFactory, NameChanged and IPChanged on the goroutine of the DCP responder. A method may call the methods of the Device that read or set its data (SetInput, Output, ARs, ...), AbortAR, which only requests the abort, and Close, which stops waiting for the method it is called from after Config.CloseTimeout.
 
-The device goroutine waits for a method until it returns, with two exceptions: when the AR's abort is admitted, the alarm goroutine stops waiting for AlarmAck and the PrmEnd goroutine for PrmEnd (as it does when PrmEnd's context ends); and Close stops waiting for every method at its bound. Such a method is abandoned: it goes on running, counted in Stats().Callbacks until it returns, and what it returns is discarded. No further call of the AR (or, after Close, of the device) starts.
+The device goroutine waits for a method until it returns, with three exceptions: when the AR's abort is admitted, the alarm goroutine stops waiting for AlarmAck and the PrmEnd goroutine for PrmEnd (as it does when PrmEnd's context ends); the RPC worker stops waiting for ReadRecord and WriteRecord when their context ends (the request's deadline, 30 s, or the controller's cancel) and answers "read error" or "write error"; and Close stops waiting for every method at its bound. Such a method is abandoned: it goes on running, counted in Stats().Callbacks until it returns, and what it returns is discarded (a WriteRecord abandoned that way may still store the data). No further call of the AR (or, after Close, of the device) starts. An abandoned ReadRecord or WriteRecord keeps its request's place among the 6 until it returns.
 
 Each method of a configured Handler runs on a goroutine of its own while the device goroutine waits for it, so that a method that panics or ends its goroutine (runtime.Goexit) does not take the device goroutine with it. Such a method is logged and counts as a refusal where the method decides: ReadRecord and WriteRecord answer "read error" or "write error", PrmEnd aborts the AR as an error does, ResetToFactory answers BlockErrorSetNotPossible. Where it reports, the device goes on as if it had returned.
 
@@ -996,6 +1005,14 @@ type Stats struct {
 	// those it stopped waiting for (abandoned): when the AR they ran for
 	// was aborted or when the device closed.
 	Callbacks profinet.CallbackStats
+	// Busy counts the RPC requests refused at once because every
+	// reservation for application code was taken. When the application
+	// configured a Handler, Authorize, Events, Store or Metrics, at most 6
+	// of the RPC server's 8 workers serve a Connect, Control, Read or
+	// Write at a time, one source (an IPv4 address or an IPv6 /64) one of
+	// them, and a reservation is held until the request's callbacks
+	// return, abandoned ones included; a Release is always served.
+	Busy uint64
 }
 ```
 

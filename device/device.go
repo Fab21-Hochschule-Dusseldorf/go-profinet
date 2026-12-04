@@ -18,8 +18,10 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-profinet"
@@ -179,7 +181,32 @@ type Config struct {
 	// abandoned, counted in Stats().Callbacks until they return, and what
 	// they return is discarded. Zero means 5 s.
 	CloseTimeout time.Duration
+
+	// rpcTimeout, when a test set it, replaces the RPC server's
+	// HandlerTimeout.
+	rpcTimeout time.Duration
 }
+
+// needsBudget reports whether the application configured code that an RPC
+// request can run on its worker.
+func (d *Device) needsBudget() bool {
+	c := &d.cfg
+	return c.Handler != nil || c.Authorize != nil || c.Events != nil || c.Store != nil || c.Metrics != nil
+}
+
+// rpcWorkers is the number of the RPC server's workers, and appWorkers the
+// number of them that may serve a request that runs application code: a
+// Connect, a Read or Write, a PrmBegin or PrmEnd. The other two stay for
+// the requests that run none (a Release), so a controller can end its AR
+// while application code holds the others. PROFINET RPC authenticates
+// nobody, so one source (an IPv4 address or an IPv6 /64) holds at most
+// perSource of them: max(1, appWorkers/8). A request that finds no
+// reservation for application code is refused at once (serve.go).
+const (
+	rpcWorkers = 8
+	appWorkers = rpcWorkers - 2
+	perSource  = max(1, appWorkers/8)
+)
 
 type key struct {
 	slot, subslot uint16
@@ -316,6 +343,13 @@ type Device struct {
 	// exec runs the application's callbacks and accounts for them
 	// (guarded.go): Close stops waiting for them at its bound.
 	exec *guard.Exec
+	// budget bounds the RPC requests that may run application code at
+	// once (appWorkers); busy counts those refused because it was full.
+	// appCode is set when the application configured code a request can
+	// run; without it no request takes a reservation.
+	budget  *guard.Budget[netip.Prefix]
+	busy    atomic.Uint64
+	appCode bool
 
 	// connectHook, when a test set it before the first Connect, runs on
 	// the goroutine of a Connect at the stages below.
@@ -460,7 +494,9 @@ func New(cfg Config) (*Device, error) {
 		ctx:        ctx,
 		cancel:     cancel,
 		exec:       x,
+		budget:     guard.NewBudget[netip.Prefix](appWorkers, perSource),
 	}
+	d.appCode = d.needsBudget()
 	d.model.Each(func(p model.PluggedSubmodule) {
 		k := key{p.Slot, p.Submodule.Subslot}
 		t := p.Submodule.Type()
@@ -528,7 +564,7 @@ func (d *Device) start() error {
 	if err != nil {
 		return fmt.Errorf("device: RPC socket: %w", err)
 	}
-	d.rpcSrv = rpc.NewServer(conn, true, rpc.ServerOptions{Logger: d.log})
+	d.rpcSrv = rpc.NewServer(conn, true, rpc.ServerOptions{Workers: rpcWorkers, HandlerTimeout: d.cfg.rpcTimeout, Logger: d.log})
 	d.rpcSrv.Register(pnio.DeviceInterface, pnio.InterfaceVersion, rpc.HandlerFunc(d.serveRPC))
 	if d.cfg.SNMP != nil {
 		if err := d.startSNMP(); err != nil {
