@@ -33,8 +33,15 @@ that.
   }
   ```
 
+- Until the release, the AR is still found: a second `AbortAR` joins the
+  abort and returns nil, where it used to return `profinet.ErrNotFound`
+  once the first had returned. Code that relies on `ErrNotFound` to learn
+  that an AR is gone waits for `AbortARDone` first.
 - `AbortAR` may now be called from every `Handler` method; from
   `AlarmAck` it used to deadlock.
+- An alarm that waits for the previous alarm of its priority when the
+  AR's abort is admitted is not sent: `SendAlarm` returns an error
+  matching `profinet.ErrAborted`.
 
 ### `Close` is bounded and may be called from a callback
 

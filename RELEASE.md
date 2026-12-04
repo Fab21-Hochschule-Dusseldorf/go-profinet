@@ -100,7 +100,9 @@ is not yet compliant with policy 1.8.
 None in the API (gorelease: compatible, minor). Behaviour:
 
 - `Device.AbortAR` returns when the abort is admitted, before the AR is
-  released; `AbortARDone` waits for the release.
+  released; `AbortARDone` waits for the release. Until then the AR is
+  still found, and a second `AbortAR` joins the abort and returns nil
+  rather than `profinet.ErrNotFound`.
 - `Close` returns after at most `CloseTimeout` while application callbacks
   still run; they are abandoned and counted, and run on until they return.
 
@@ -121,7 +123,10 @@ docs/upgrading.md says what an application changes.
   `TestRerunWaitsForTheRelease`, `TestCloseAbandonsABlockedCallback`
   (C4, C11: `ReadRecord`, `AlarmAck`, `StateChanged`, `Authorize`,
   `Store.Save`), `TestCloseFromCallbacks` (C4: the same seven sites),
-  `TestRequestAbortLifecycle`, `TestAlarmDataAfterAdmission`;
+  `TestRequestAbortLifecycle`, `TestAlarmDataAfterAdmission`,
+  `TestAlarmWaitingAtAdmission` (an alarm queued behind the previous one
+  of its priority when the abort is admitted returns `ErrAborted` and is
+  not sent);
   `TestConnectResources` also refuses a Connect when no alarm reference
   is free and checks that its FrameID is given back.
 - `controller`: `TestCloseFromOnState` (`Device.Close` and

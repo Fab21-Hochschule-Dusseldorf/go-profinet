@@ -397,7 +397,8 @@ func TestAuthorizeLateAllow(t *testing.T) {
 	if h.reads.Load() != 0 {
 		t.Fatal("read while the decision blocks")
 	}
-	if err := d.AbortAR(req.AR.ARUUID); err != nil {
+	released, err := d.AbortARDone(req.AR.ARUUID)
+	if err != nil {
 		t.Fatal(err)
 	}
 	close(release)
@@ -405,12 +406,15 @@ func TestAuthorizeLateAllow(t *testing.T) {
 	if h.reads.Load() != 0 {
 		t.Fatal("a late allow started the read")
 	}
+	// Until its teardown has released it, the AR is found and a further
+	// request joins its abort; afterwards it is gone.
+	<-released
 	if err := d.AbortAR(req.AR.ARUUID); !errors.Is(err, profinet.ErrNotFound) {
-		t.Fatalf("AbortAR of a closed AR: %v", err)
+		t.Fatalf("AbortAR of a released AR: %v", err)
 	}
 	sar := p.ioSAR()
 	sar.AR.ActivityTimeoutFactor = 1 // 100 ms
-	_, err := p.connect(sar)
+	_, err = p.connect(sar)
 	wantStatus(t, err, pnio.Code1CMRPC, pnio.CMRPCStateConflict)
 	if len(d.ARs()) != 0 {
 		t.Fatalf("ARs %+v", d.ARs())

@@ -425,7 +425,7 @@ ARs returns the application relationships.
 func (d *Device) AbortAR(uuid rpc.UUID) error
 ```
 
-AbortAR requests the abort of an application relationship: the device tells its controller with an ERR PDU (reason pnio.AbortUser) and releases what the AR holds. It returns once the abort is admitted, not when it is complete: from then on the AR refuses every record, alarm, transition and cyclic use, and its Config.Authorize grant has ended. The release follows on a goroutine of the device, one per AR however many aborts are requested, and Handler.StateChanged reports Closed after it; AbortARDone reports when it is complete. It returns an error matching profinet.ErrNotFound when the device has no such AR. It may be called from every Handler method, Config.Authorize and Config.Events.
+AbortAR requests the abort of an application relationship: the device tells its controller with an ERR PDU (reason pnio.AbortUser) and releases what the AR holds. It returns once the abort is admitted, not when it is complete: from then on the AR refuses every record, alarm, transition and cyclic use, and its Config.Authorize grant has ended. The release follows on a goroutine of the device, one per AR however many aborts are requested, and Handler.StateChanged reports Closed after it; AbortARDone reports when it is complete. An AR whose abort was admitted is still found until it is released (ARs lists it): a further AbortAR joins that abort and returns nil. It returns an error matching profinet.ErrNotFound when the device has no such AR, also once the AR is released. It may be called from every Handler method, Config.Authorize and Config.Events.
 
 #### func (Device) AbortARDone
 

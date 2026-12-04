@@ -229,9 +229,12 @@ func (d *Device) Stats() Stats {
 // transition and cyclic use, and its Config.Authorize grant has ended.
 // The release follows on a goroutine of the device, one per AR however
 // many aborts are requested, and Handler.StateChanged reports Closed
-// after it; AbortARDone reports when it is complete. It returns an error
-// matching profinet.ErrNotFound when the device has no such AR. It may be
-// called from every Handler method, Config.Authorize and Config.Events.
+// after it; AbortARDone reports when it is complete. An AR whose abort
+// was admitted is still found until it is released (ARs lists it): a
+// further AbortAR joins that abort and returns nil. It returns an error
+// matching profinet.ErrNotFound when the device has no such AR, also once
+// the AR is released. It may be called from every Handler method,
+// Config.Authorize and Config.Events.
 func (d *Device) AbortAR(uuid rpc.UUID) error {
 	_, err := d.AbortARDone(uuid)
 	return err
