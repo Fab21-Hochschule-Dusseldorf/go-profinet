@@ -97,6 +97,10 @@ type ResponderStats struct {
 	RateLimited, Refused uint64
 	// Hello is the number of DCP Hello requests sent.
 	Hello uint64
+	// Callbacks counts the policy's callbacks (Policy.Authorize and
+	// Policy.Audit) that run, and those the responder stopped waiting for
+	// when it closed.
+	Callbacks profinet.CallbackStats
 }
 
 // Responder answers DCP requests for one [Station] on a port.
@@ -135,6 +139,8 @@ type Responder struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	once   sync.Once
+	// exec runs the policy's callbacks; Close stops waiting for them.
+	exec *guard.Exec
 }
 
 // NewResponder starts answering DCP requests on mux.
@@ -156,7 +162,7 @@ func NewResponder(mux *l2.Mux, station Station, opts ResponderOptions) (*Respond
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &Responder{mux: mux, sub: sub, station: station, opts: opts, log: log, ctx: ctx, cancel: cancel, txFor: transactionHold,
+	r := &Responder{mux: mux, sub: sub, station: station, opts: opts, log: log, ctx: ctx, cancel: cancel, txFor: transactionHold, exec: guard.NewExec(),
 		identifyLim: newLimiter(pol.IdentifyLimit, pol.Sources), setLim: newLimiter(pol.SetLimit, pol.Sources)}
 	// The spread of Identify responses: a fixed fraction of the window,
 	// derived from the MAC address as IEC 61158-6-10 suggests.
@@ -189,6 +195,7 @@ func (r *Responder) Stats() ResponderStats {
 		Malformed: r.malformed.Load(),
 		Ignored:   r.ignored.Load(),
 		Hello:     r.hellos.Load(),
+		Callbacks: r.exec.Stats(),
 
 		RateLimited: r.rateLimited.Load(),
 		Refused:     r.refused.Load(),
@@ -196,9 +203,14 @@ func (r *Responder) Stats() ResponderStats {
 }
 
 // Close stops the responder. It is safe to call more than once and from
-// multiple goroutines.
+// multiple goroutines. It does not wait for a Policy.Authorize or
+// Policy.Audit still running: that callback is abandoned (counted in
+// Stats().Callbacks until it returns) and what it returns is discarded, so
+// Close may be called from it. The Station's methods are not abandoned:
+// Close waits for the one running.
 func (r *Responder) Close() error {
 	r.once.Do(func() {
+		r.exec.Stop()
 		// Under helloMu: StartHello starts no sequence after this.
 		r.helloMu.Lock()
 		r.cancel()
@@ -443,8 +455,8 @@ func (r *Responder) authorize(ctx context.Context, src ethernet.MAC, b Block) Bl
 		return BlockErrorNone
 	}
 	req := SetRequest{Source: src, Block: b.ID, Qualifier: b.Info, Data: append([]byte(nil), b.Data...)}
-	var err error
-	if gerr := guard.Call(func() { err = f(ctx, req) }); gerr != nil {
+	err, gerr := guard.Do(r.exec, nil, func() error { return f(ctx, req) })
+	if gerr != nil {
 		logx.Log(ctx, r.log, logx.Warn, "dcp: Set decision failed", "source", src, "block", b.ID, "error", gerr)
 		return BlockErrorSetNotPossible
 	}
@@ -498,7 +510,7 @@ func (r *Responder) audit(e AuditEvent) {
 		r.log.Infof("%s", e)
 	}
 	if f := r.opts.Policy.Audit; f != nil {
-		if err := guard.Call(func() { f(e) }); err != nil {
+		if err := r.exec.Call(nil, func() { f(e) }); err != nil && !errors.Is(err, guard.ErrAbandoned) && !errors.Is(err, guard.ErrStopped) {
 			r.log.Warnf("dcp: Audit: %v", err)
 		}
 	}

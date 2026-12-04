@@ -9,7 +9,11 @@ v1.0.0 the API may change between minor versions; changes are listed in
 
 - Constructors (`New`, `NewClient`, `NewResponder`, `NewAgent`, ...) start a
   component; `Close` stops it, waits for its goroutines and is safe to call
-  twice. Methods of the components are safe for concurrent use.
+  twice. Methods of the components are safe for concurrent use. A device,
+  a controller and a DCP responder wait for application callbacks only
+  within a bound and then abandon them: such a callback runs on until it
+  returns, what it returns is discarded, and it is counted
+  ([OBSERVABILITY.md](OBSERVABILITY.md)).
 - Blocking calls take a `context.Context` and return when it is done.
   Defaults that bound a call (timeouts, retries) apply when the context has
   no deadline.
@@ -44,7 +48,7 @@ v1.0.0 the API may change between minor versions; changes are listed in
 
 | Symbol | Purpose |
 |--------|---------|
-| `New(Config) (*Controller, error)` | start a controller on a `*l2.Mux`; `Config.ListenPacket` opens its UDP sockets (nil: the OS), `RPCPort` its RPC server port (34964), `StationName`, `VendorID`/`DeviceID`/`Instance` (its object UUID), `DCP` options, `Logger`, `Metrics`, `Allowed` (an `Allowlist` of what it sends) |
+| `New(Config) (*Controller, error)` | start a controller on a `*l2.Mux`; `Config.ListenPacket` opens its UDP sockets (nil: the OS), `RPCPort` its RPC server port (34964), `StationName`, `VendorID`/`DeviceID`/`Instance` (its object UUID), `DCP` options, `Logger`, `Metrics`, `Allowed` (an `Allowlist` of what it sends), `CloseTimeout` (how long `Close` waits for `OnState`, `OnAlarm` and `Metrics`; `(*Controller).Callbacks()` counts those it abandoned) |
 | `(*Controller).AddDevice(DeviceConfig) (*Device, error)` | add a device and start its lifecycle |
 | `(*Controller).Device(name)`, `Devices()`, `DCP()`, `RPC()`, `ObjectUUID()`, `Close()` | access and shutdown |
 | `DeviceConfig` | `StationName`, `Model` (required), `IP`/`AssignIP`/`PermanentIP`, `SendClockFactor`, `ReductionRatio`, `WatchdogFactor`, `DataHoldFactor`, `Advanced` (RT_CLASS_2 advanced startup), `RTClass` (only the startup mode's class; RT_CLASS_UDP and the others are refused with `ErrUnsupported`), `ActivityTimeout`, `RTATimeoutFactor`, `RTARetries`, `Parameters`, `PeerChecks` (the expected neighbor of each port, written before PrmEnd), `SystemRedundancy` (experimental IOCARSR of an S2 AR set; `Device.SetPrimary`, `RedundancyAck`), `RPCTimeout`, `ReconnectMin`/`ReconnectMax`/`ReconnectJitter` (the backoff between connection attempts), `OnAlarm`, `OnState` |
@@ -65,13 +69,13 @@ v1.0.0 the API may change between minor versions; changes are listed in
 
 | Symbol | Purpose |
 |--------|---------|
-| `New(Config) (*Device, error)` | start a device: `Model` and `Mux` required; `StationName`, `IP`, `ListenPacket`, `ApplyIP` (apply a DCP Set IP to the IP stack), `RPCPort`, `Handler`, `IM` (I&M1–4), `DHCP`/`IPFromDHCP`/`SetDHCP` (the DHCP options DCP reports and a handler for their Set), `DCPPolicy` (read-only DCP, rate limits, audit events), `RejectSupervisorAR`, `DisableLLDP`, `LLDPInterval`, `ApplicationReadyTimeout`, `SNMP` (an opt-in read-only SNMP agent), `Store`/`StoreKey` (persistence of the permanent name and IP suite, DHCP options and I&M records across restarts), `SystemRedundancy` (experimental S2 AR sets; `Device.SystemRedundancy` reports them), `Authorize` (an `Authorizer` that decides Connect, Read, Write, PrmBegin and PrmEnd before the device carries them out), `Events` (typed security-relevant facts), `Logger`, `Metrics`; `Bridge` makes it a multiport device (one port submodule, MAC, LLDP agent and link state per bridge port; `Mux` on the bridge's CPU port) |
+| `New(Config) (*Device, error)` | start a device: `Model` and `Mux` required; `StationName`, `IP`, `ListenPacket`, `ApplyIP` (apply a DCP Set IP to the IP stack), `RPCPort`, `Handler`, `IM` (I&M1–4), `DHCP`/`IPFromDHCP`/`SetDHCP` (the DHCP options DCP reports and a handler for their Set), `DCPPolicy` (read-only DCP, rate limits, audit events), `RejectSupervisorAR`, `DisableLLDP`, `LLDPInterval`, `ApplicationReadyTimeout`, `SNMP` (an opt-in read-only SNMP agent), `Store`/`StoreKey` (persistence of the permanent name and IP suite, DHCP options and I&M records across restarts), `SystemRedundancy` (experimental S2 AR sets; `Device.SystemRedundancy` reports them), `Authorize` (an `Authorizer` that decides Connect, Read, Write, PrmBegin and PrmEnd before the device carries them out), `Events` (typed security-relevant facts), `Logger`, `Metrics`, `CloseTimeout` (how long `Close` waits for application callbacks before it abandons them); `Bridge` makes it a multiport device (one port submodule, MAC, LLDP agent and link state per bridge port; `Mux` on the bridge's CPU port) |
 | `(*Device).SetInput(slot, subslot, data, iops)`, `Output(slot, subslot)` | process data |
 | `(*Device).SendAlarm(ctx, Alarm)` | a process (or other) alarm to every AR that owns the submodule; waits for the AlarmAck |
 | `(*Device).AddDiagnosis`, `RemoveDiagnosis`, `Diagnoses` | diagnosis records with diagnosis alarms (appears/disappears) |
 | `Authorizer`, `Request` (`Op`, `Source`, `AR`, `Replaces`, `Submodules`, `Record`, `Implicit`, `Data`), `Operation` (`OpConnect`, `OpRead`, `OpWrite`, `OpPrmBegin`, `OpPrmEnd`), `SubmoduleRef`, `ErrLateDecision`, `ErrDecisionFailed` | the decision point of `Config.Authorize` |
 | `Event`, `EventKind` (`EventDecided`, `EventConnectRefused`) | the facts of `Config.Events` |
-| `(*Device).Stats() Stats` (`DCP`, `RPC`, `UnknownFrames`, `ARs []ARStats`), `AbortAR(uuid)` | the device's counters; abort an AR (ends a grant) |
+| `(*Device).Stats() Stats` (`DCP`, `RPC`, `UnknownFrames`, `ARs []ARStats`, `Callbacks`), `AbortAR(uuid)`, `AbortARDone(uuid) (<-chan struct{}, error)` | the device's counters; request an AR's abort (ends a grant at once; the release follows, and the channel closes when it is complete) |
 | `(*Device).ARs() []ARInfo` (ID, UUID, type, state, controller, FrameIDs, input cycle, the output IOCR's SendClockFactor, ReductionRatio, WatchdogFactor and DataHoldFactor, close reason), `StationName()`, `IP()`, `DHCP()`, `ObjectUUID()`, `RPCAddr()`, `StoreError()`, `Close()` | |
 | `Handler`, `NopHandler` | what the application decides: user records (`ReadRecord`, `WriteRecord`), `PrmEnd`, `StateChanged`, `AlarmAck`, `Signal`, `ResetToFactory`, `NameChanged`, `IPChanged` |
 | `RecordError(code1, code2) error` | a PNIORW error for a Handler to return |

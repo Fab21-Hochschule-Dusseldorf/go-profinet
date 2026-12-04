@@ -39,6 +39,10 @@ type ackKey struct {
 
 // alarmData handles a DATA PDU from the controller: an AlarmAck.
 func (d *Device) alarmData(a *ar, b []byte) {
+	if a.ended.Load() {
+		// The AR's abort was admitted: nothing more of it is reported.
+		return
+	}
 	a.touch()
 	blk, _, err := pnio.ReadBlock(b)
 	if err != nil {
@@ -62,7 +66,7 @@ func (d *Device) alarmData(a *ar, b []byte) {
 		} else {
 			d.log.Debugf("device: AR %s: AlarmAck %d for no outstanding alarm", a.uuid, k.seq)
 		}
-		d.handler.AlarmAck(a.info(), ack)
+		d.alarmAckCall(a, ack)
 	default:
 		d.log.Debugf("device: AR %s: unexpected %s on the alarm CR", a.uuid, blk.Header.Type)
 	}
@@ -152,6 +156,13 @@ func (d *Device) sendAlarmSeq(ctx context.Context, a *ar, al Alarm, modIdent, su
 		}
 	}()
 	a.mu.Lock()
+	if a.aborting {
+		// The abort was admitted while this alarm waited for the one
+		// before it: the AR takes no further alarm, and the abort, which
+		// closed the alarm waits it found, would not close this one's.
+		a.mu.Unlock()
+		return 0, fmt.Errorf("device: alarm to AR %s: %w", a.uuid, profinet.ErrAborted)
+	}
 	seq := a.alarmSeq[prio]
 	a.alarmSeq[prio] = (seq + 1) & pnio.AlarmSpecSeqMask
 	k := ackKey{high: al.High, seq: seq}
@@ -229,7 +240,7 @@ func (d *Device) sendAlarmSeq(ctx context.Context, a *ar, al Alarm, modIdent, su
 // timeout aborts the AR (the endpoint sends nothing again).
 func (d *Device) transportErr(a *ar, err error) error {
 	if errors.Is(err, profinet.ErrTimeout) {
-		d.goAbort(a, pnio.AbortAlarmSend, true)
+		d.requestAbort(a, pnio.AbortAlarmSend, true)
 	}
 	// The AR ended (release, abort) while the transport waited for its
 	// acknowledgement: its endpoint was closed under it. Only a closed

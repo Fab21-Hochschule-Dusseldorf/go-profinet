@@ -74,6 +74,11 @@ type recordedCPU struct {
 	t      *testing.T
 	ep     *vnet.Endpoint
 	frames chan []byte
+
+	// The cyclic output frame the CPU keeps sending (cycle).
+	cycMu   sync.Mutex
+	cycF    []byte
+	cycling bool
 }
 
 func newRecordedCPU(t *testing.T, n *vnet.Network) *recordedCPU {
@@ -422,12 +427,14 @@ func replayStartup(t *testing.T) replayed {
 	copy(pdu[40:56], gotU.Payload[40:56]) // activity UUID, same drep
 	copy(pdu[64:68], gotU.Payload[64:68]) // sequence number
 	cpu.send(udpFrame(recDevMAC, recCPUMAC, ru.Src, gu.Src, pdu))
+	// Cyclic: the CPU's output frame 0x8001 (rt-cyclic, frame 2): data
+	// status 0x35, every IOPS and IOCS GOOD, outputs zero. The CPU keeps
+	// sending it, as it does once the AR runs: the data hold time is
+	// 96 ms (3 × 32 ms).
+	cpu.cycle(capture.MustLoad("pnio-rs/s7-1500_p-net_rt-output-8001.hex"))
 
 	waitState(t, d, ARStateData)
 
-	// Cyclic: the CPU's output frame 0x8001 (rt-cyclic, frame 2): data
-	// status 0x35, every IOPS and IOCS GOOD, outputs zero.
-	cpu.send(capture.MustLoad("pnio-rs/s7-1500_p-net_rt-output-8001.hex"))
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		data, iops, ok := d.Output(2, 1)
@@ -442,7 +449,7 @@ func replayStartup(t *testing.T) replayed {
 	// The echo frame: %Q0.0 = TRUE (QB0 = 0x01, slot 2) and, on the echo
 	// module (QB2..QB9), QD2 = 16#12345678 and QD6 = 1.5: declaration
 	// order, big endian, IEEE 754.
-	cpu.send(capture.MustLoad("pnio-rs/s7-1500_p-net_rt-output-8001-echo.hex"))
+	cpu.cycle(capture.MustLoad("pnio-rs/s7-1500_p-net_rt-output-8001-echo.hex"))
 	deadline = time.Now().Add(3 * time.Second)
 	for {
 		data, _, _ := d.Output(4, 1)
@@ -471,7 +478,22 @@ func replayStartup(t *testing.T) replayed {
 // AR. Dynamic field: the cycle counter, which advances by 1024 (32 ms in
 // 31.25 µs units) per frame as in the recording.
 func (c *recordedCPU) keepCyclic() {
-	f := append([]byte(nil), capture.MustLoad("pnio-rs/s7-1500_p-net_rt-output-8001-echo.hex")...)
+	c.cycle(capture.MustLoad("pnio-rs/s7-1500_p-net_rt-output-8001-echo.hex"))
+}
+
+// cycle sends f as the CPU's cyclic output frame every 8 ms from now on,
+// its cycle counter advancing by the AR's 1024 per send; a later call
+// replaces the frame.
+func (c *recordedCPU) cycle(f []byte) {
+	c.cycMu.Lock()
+	c.cycF = append([]byte(nil), f...)
+	start := !c.cycling
+	c.cycling = true
+	cc := binary.BigEndian.Uint16(f[len(f)-4:])
+	c.cycMu.Unlock()
+	if !start {
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -479,16 +501,19 @@ func (c *recordedCPU) keepCyclic() {
 		defer wg.Done()
 		tick := time.NewTicker(8 * time.Millisecond)
 		defer tick.Stop()
-		cc := binary.BigEndian.Uint16(f[len(f)-4:])
 		for {
+			c.cycMu.Lock()
+			f := c.cycF
+			cc += 1024
+			binary.BigEndian.PutUint16(f[len(f)-4:], cc)
+			f = append([]byte(nil), f...)
+			c.cycMu.Unlock()
+			_ = c.ep.WriteFrame(ctx, f)
 			select {
 			case <-ctx.Done():
 				return
 			case <-tick.C:
 			}
-			cc += 1024
-			binary.BigEndian.PutUint16(f[len(f)-4:], cc)
-			_ = c.ep.WriteFrame(ctx, f)
 		}
 	}()
 	c.t.Cleanup(func() { cancel(); wg.Wait() })

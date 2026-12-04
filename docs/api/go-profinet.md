@@ -93,6 +93,24 @@ func (b Backoff) Delay(attempt int, r float64) time.Duration
 
 Delay returns the wait before the given attempt (1 for the first retry) with r, a random number in \[0, 1), applied to the jitter.
 
+### type CallbackStats
+
+```go
+type CallbackStats struct {
+	// Running is the number of callbacks running now, abandoned ones
+	// included.
+	Running int
+	// Abandoned is the number of running callbacks nobody waits for any
+	// more.
+	Abandoned int
+	// AbandonedTotal counts every callback abandoned since the component
+	// started.
+	AbandonedTotal uint64
+}
+```
+
+CallbackStats count the application callbacks of a component (a device, a controller, a DCP responder): the Handler methods, decisions, Events, Metrics and stores it calls. A callback is abandoned when the operation it runs for ended without it (an AR aborted, the component closed): the library no longer waits for it and discards what it returns, and it is counted here until it returns. Abandoned callbacks belong to the component: they still count after the AR or connection they ran for was replaced.
+
 ### type ContextLogger
 
 ```go

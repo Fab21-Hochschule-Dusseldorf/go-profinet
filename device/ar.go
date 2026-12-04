@@ -4,12 +4,12 @@ package device
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-profinet"
@@ -108,6 +108,23 @@ type ar struct {
 	heir *ar
 	// sr is set for an IOCARSR (system redundancy, sr.go).
 	sr *srFields
+
+	// The end of the AR (abort.go). aborting is set, under mu, when an
+	// abort is admitted: from then on the AR refuses every record,
+	// alarm, cyclic use and transition but the one to Closed, and the
+	// abort's teardown is the only one. ended mirrors it for the cyclic
+	// goroutines, which read it without the lock. ctx is cancelled at
+	// the admission: what runs for the AR (PrmEnd, an AlarmAck the
+	// alarm goroutine waits for) is no longer waited for. done is closed
+	// when the teardown has released what the AR holds, finished when it
+	// has also reported the end.
+	aborting bool
+	notify   bool
+	ended    atomic.Bool
+	ctx      context.Context
+	stopCtx  context.CancelFunc
+	done     chan struct{}
+	finished chan struct{}
 }
 
 // outTiming is the timing of the output IOCR from the Connect.
@@ -144,30 +161,45 @@ func (a *ar) infoLocked() ARInfo {
 	return i
 }
 
-// transition moves the AR to state to, if the state machine allows it.
+// transition moves the AR to state to, if the state machine allows it,
+// and reports it.
 func (a *ar) transition(to ARState) error {
+	if err := a.commit(to); err != nil {
+		return err
+	}
+	a.report()
+	return nil
+}
+
+// commit moves the AR to state to, if the state machine allows it, and
+// queues the transition for report. An AR whose abort was admitted moves
+// to Closed only.
+func (a *ar) commit(to ARState) error {
 	a.mu.Lock()
 	from := a.state
-	if !CanTransition(from, to) {
+	if !CanTransition(from, to) || a.aborting && to != ARStateClosed {
 		a.mu.Unlock()
 		return fmt.Errorf("device: AR %s: %w: %s → %s", a.uuid, profinet.ErrInvalidState, from, to)
 	}
 	a.state = to
 	a.events = append(a.events, stateEvent{info: a.infoLocked(), from: from, to: to})
+	a.mu.Unlock()
+	a.d.log.Debugf("device: AR %s: %s → %s", a.uuid, from, to)
+	return nil
+}
+
+// report reports the queued transitions to the handler, unless another
+// goroutine does: it then reports them after those before them.
+func (a *ar) report() {
+	a.mu.Lock()
 	if a.notifying {
-		// Another goroutine is reporting transitions: it reports this one
-		// after those before it.
 		a.mu.Unlock()
-		a.d.log.Debugf("device: AR %s: %s → %s", a.uuid, from, to)
-		return nil
+		return
 	}
 	// Report the transitions one at a time and in their order, without
 	// holding the lock: a handler may call into the device, even cause
 	// the next transition, which is then queued and reported after this.
 	a.notifying = true
-	a.mu.Unlock()
-	a.d.log.Debugf("device: AR %s: %s → %s", a.uuid, from, to)
-	a.mu.Lock()
 	for len(a.events) > 0 {
 		ev := a.events[0]
 		a.events = a.events[1:]
@@ -178,7 +210,6 @@ func (a *ar) transition(to ARState) error {
 	}
 	a.notifying = false
 	a.mu.Unlock()
-	return nil
 }
 
 // stateEvent is a transition to report to the handler.
@@ -187,9 +218,15 @@ type stateEvent struct {
 	from, to ARState
 }
 
+// currentState is the state the device acts on: Closed once an abort is
+// admitted, while the AR's info still reports the state it is in until
+// the teardown has released it.
 func (a *ar) currentState() ARState {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.aborting {
+		return ARStateClosed
+	}
 	return a.state
 }
 
@@ -596,7 +633,10 @@ func (d *Device) connect(ctx context.Context, from net.Addr, req *pnio.ConnectRe
 		seq:          seq,
 		prmEndPlug:   make(chan uint16, 16),
 		building:     true,
+		done:         make(chan struct{}),
+		finished:     make(chan struct{}),
 	}
+	a.ctx, a.stopCtx = context.WithCancel(context.Background())
 	if req.ARRPC != nil && req.ARRPC.InitiatorRPCServerPort != 0 {
 		a.ctrlPort = int(req.ARRPC.InitiatorRPCServerPort)
 	}
@@ -644,7 +684,7 @@ func (d *Device) connect(ctx context.Context, from net.Addr, req *pnio.ConnectRe
 	resp.ARServer = &pnio.ARServerBlock{StationName: d.StationName()}
 
 	if !iosar {
-		outID, err := d.allocFrameID(out)
+		outID, err := d.allocFrameID(a, out)
 		if err != nil {
 			return fail(pnio.Code1CMRPC, pnio.CMRPCOutOfMemory)
 		}
@@ -655,7 +695,7 @@ func (d *Device) connect(ctx context.Context, from net.Addr, req *pnio.ConnectRe
 			{Type: out.Type, Reference: out.Reference, FrameID: outID},
 		}
 		if err := d.openAlarms(a, req.AlarmCR); err != nil {
-			d.releaseFrameID(outID)
+			d.releaseFrameID(a, outID)
 			return fail(pnio.Code1CMRPC, pnio.CMRPCOutOfMemory)
 		}
 		resp.AlarmCR = &pnio.AlarmCRBlockRes{Type: 1, LocalAlarmReference: a.alarmRef, MaxAlarmDataLength: a.maxAlarmData}
@@ -725,29 +765,32 @@ func (d *Device) connect(ctx context.Context, from net.Addr, req *pnio.ConnectRe
 			return ended()
 		}
 		a.mu.Lock()
-		a.cmiTimer = time.AfterFunc(a.cmiTimeout, func() {
-			if s := a.currentState(); s == ARStateParameterizing || s == ARStateAppReadyPending {
-				d.log.Warnf("device: AR %s: CM activity timeout in %s", a.uuid, s)
-				d.goAbort(a, pnio.AbortCMITimeout, true)
-			}
-		})
+		if !a.aborting {
+			a.cmiTimer = time.AfterFunc(a.cmiTimeout, func() {
+				if s := a.currentState(); s == ARStateParameterizing || s == ARStateAppReadyPending {
+					d.log.Warnf("device: AR %s: CM activity timeout in %s", a.uuid, s)
+					d.requestAbort(a, pnio.AbortCMITimeout, true)
+				}
+			})
+		}
 		a.mu.Unlock()
 	}
 	logx.Log(ctx, d.log, logx.Info, "device: AR established", "ar", a.uuid, "type", a.typ, "controller", a.ctrlName, "source", from)
 	return resp, nil
 }
 
-func (d *Device) allocFrameID(out *pnio.IOCRBlockReq) (uint16, error) {
+// allocFrameID gives the AR a the FrameID of its output CR.
+func (d *Device) allocFrameID(a *ar, out *pnio.IOCRBlockReq) (uint16, error) {
 	lo, hi, _ := pnio.FrameIDRange(out.RTClass())
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if out.FrameID != pnio.FrameIDAssign && !d.frameIDs[out.FrameID] {
-		d.frameIDs[out.FrameID] = true
+	if out.FrameID != pnio.FrameIDAssign && d.frameIDs[out.FrameID] == nil {
+		d.frameIDs[out.FrameID] = a
 		return out.FrameID, nil
 	}
 	for id := lo; lo <= hi; id++ {
-		if !d.frameIDs[id] {
-			d.frameIDs[id] = true
+		if d.frameIDs[id] == nil {
+			d.frameIDs[id] = a
 			return id, nil
 		}
 		if id == hi {
@@ -757,9 +800,13 @@ func (d *Device) allocFrameID(out *pnio.IOCRBlockReq) (uint16, error) {
 	return 0, fmt.Errorf("device: %w: no free FrameID", profinet.ErrResourceExhausted)
 }
 
-func (d *Device) releaseFrameID(id uint16) {
+// releaseFrameID gives back the FrameID id of the AR a; one that another
+// AR holds now stays with it.
+func (d *Device) releaseFrameID(a *ar, id uint16) {
 	d.mu.Lock()
-	delete(d.frameIDs, id)
+	if d.frameIDs[id] == a {
+		delete(d.frameIDs, id)
+	}
 	d.mu.Unlock()
 }
 
@@ -780,7 +827,7 @@ func (d *Device) openAlarms(a *ar, req *pnio.AlarmCRBlockReq) error {
 			a.peerAborted = true
 			a.peerStatus = st
 			a.mu.Unlock()
-			d.goAbort(a, pnio.AbortReason(st.Code2), false)
+			d.requestAbort(a, pnio.AbortReason(st.Code2), false)
 		},
 	}
 	var err error
@@ -823,11 +870,17 @@ func (d *Device) startCyclic(a *ar, in, out *pnio.IOCRBlockReq, outID uint16) {
 	a.consumer.OnUpdate(func(c []byte, s rt.DataStatus) { d.storeOutputs(a, c, s) })
 	d.disp.Add(a.consumer)
 	ctx := d.ctx
-	a.provTask = d.sched.Add(a.cycle, func(time.Time) { a.provider.Tick(ctx) })
+	// Once an abort is admitted the AR's tasks do nothing until its
+	// teardown removes them.
+	a.provTask = d.sched.Add(a.cycle, func(time.Time) {
+		if !a.ended.Load() {
+			a.provider.Tick(ctx)
+		}
+	})
 	a.wdTask = d.sched.Add(outCycle, func(now time.Time) {
-		// On the scheduler: the abort logs the reason.
-		if a.consumer.Check(now) {
-			d.goAbort(a, pnio.AbortConsumerDHT, true)
+		// On the scheduler: the teardown logs the reason.
+		if !a.ended.Load() && a.consumer.Check(now) {
+			d.requestAbort(a, pnio.AbortConsumerDHT, true)
 		}
 	})
 }
@@ -860,7 +913,7 @@ func (d *Device) fillInputs(a *ar, c []byte) {
 // storeOutputs copies the output C_SDU into the output images, on the
 // dispatcher goroutine.
 func (d *Device) storeOutputs(a *ar, c []byte, s rt.DataStatus) {
-	if !s.Valid() {
+	if !s.Valid() || a.ended.Load() {
 		return
 	}
 	// Of an AR set, the primary's outputs alone are applied.
@@ -898,14 +951,14 @@ func (d *Device) watchIdle(a *ar) {
 			case <-t.C:
 				a.mu.Lock()
 				idle := time.Since(a.lastActivity)
-				closed := a.state == ARStateClosed
+				closed := a.aborting || a.state == ARStateClosed
 				a.mu.Unlock()
 				if closed {
 					return
 				}
 				if idle > a.cmiTimeout {
 					d.log.Infof("device: IOSAR %s idle for %s, released", a.uuid, idle.Round(time.Millisecond))
-					d.abort(a, pnio.AbortCMITimeout, false)
+					d.requestAbort(a, pnio.AbortCMITimeout, false)
 					return
 				}
 			case <-d.ctx.Done():
@@ -924,120 +977,18 @@ func (a *ar) controllerName() string {
 	return a.ctrlName
 }
 
-// abort closes an AR. When notify is true the controller is told with an
-// ERR PDU; a release passes reason 0 and notify false.
-// goAbort aborts a in a goroutine that Close waits for. Once Close has
-// begun it does nothing: Close aborts every AR itself.
-func (d *Device) goAbort(a *ar, reason pnio.AbortReason, notify bool) {
-	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
-		return
-	}
-	d.wg.Add(1)
-	d.mu.Unlock()
-	go func() {
-		defer d.wg.Done()
-		d.abort(a, reason, notify)
-	}()
-}
-
-func (d *Device) abort(a *ar, reason pnio.AbortReason, notify bool) {
-	a.mu.Lock()
-	if a.state == ARStateClosed {
-		a.mu.Unlock()
-		return
-	}
-	if a.building {
-		// The Connect still creates what an abort releases: it carries
-		// out the first abort it was left when it is done.
-		if a.early == nil {
-			a.early = &abortRequest{reason: reason, notify: notify}
-		}
-		a.mu.Unlock()
-		return
-	}
-	a.reason = reason
-	if a.cmiTimer != nil {
-		a.cmiTimer.Stop()
-	}
-	for _, ch := range a.ackWait {
-		close(ch)
-	}
-	a.ackWait = map[ackKey]chan pnio.AlarmAck{}
-	peer, peerStatus := a.peerAborted, a.peerStatus
-	a.mu.Unlock()
-	if peer {
-		d.log.Infof("device: AR %s aborted by the controller: %s", a.uuid, peerStatus)
-	}
-	if reason != 0 {
-		d.met.OnAbort(a.ctrlName, fmt.Errorf("device: AR %s: %w: %s", a.uuid, profinet.ErrAborted, reason))
-	}
-	// The device tells the controller of its own abort; an abort by the
-	// controller's ERR PDU it answers with "AR alarm.ind(err)", as a
-	// CPU 1515-2 PN answers a device's ERR PDU in the recorded traffic
-	// (testdata/captures, pnio-rs s7-1500_p-net_alarm-err-rta-cpu-reply.hex).
-	status := pnio.AbortStatus(reason)
-	if peer {
-		notify, status = true, pnio.AbortStatus(pnio.AbortAlarmInd)
-	}
-	if notify && a.alarmLow != nil && (reason != 0 || peer) {
-		ctx, cancel := context.WithTimeout(d.ctx, 100*time.Millisecond)
-		if err := a.alarmLow.SendErr(ctx, status); err != nil && !errors.Is(err, profinet.ErrClosed) {
-			d.log.Debugf("device: AR %s: send abort: %v", a.uuid, err)
-		}
-		cancel()
-	}
-	if a.provTask != nil {
-		d.sched.Remove(a.provTask)
-	}
-	if a.wdTask != nil {
-		d.sched.Remove(a.wdTask)
-	}
-	if a.consumer != nil {
-		d.disp.Remove(a.consumer)
-		d.releaseFrameID(a.consumer.FrameID())
-	}
-	if a.alarmHigh != nil {
-		a.alarmHigh.Close()
-	}
-	if a.alarmLow != nil {
-		a.alarmLow.Close()
-	}
-	_ = a.transition(ARStateClosed)
-	// The AR leaves d.ars and its AR set together: an AR gone from ARs is
-	// gone from SystemRedundancy.
-	srAfter := func() {}
-	d.mu.Lock()
-	if d.ars[a.uuid] == a {
-		delete(d.ars, a.uuid)
-	}
-	if a.typ != pnio.ARTypeIOSAR {
-		srAfter = d.srLeaveLocked(a)
-	}
-	d.mu.Unlock()
-	srAfter()
-	// The outputs of a closed IOCAR are no longer valid; its submodules
-	// go to the next AR that expects them.
-	if a.typ != pnio.ARTypeIOSAR {
-		d.releaseOwnership(a)
-	}
-	if reason == 0 {
-		d.log.Infof("device: AR %s released", a.uuid)
-	} else {
-		d.log.Infof("device: AR %s aborted: %s", a.uuid, reason)
-	}
-}
-
 // prmEnd handles the end of parameterization: the response is sent by the
 // caller; the application is asked and ApplicationReady is sent here.
 func (d *Device) prmEnd(a *ar) {
 	d.wg.Go(func() {
-		ctx, cancel := context.WithTimeout(d.ctx, a.cmiTimeout)
+		// The AR's abort cancels the wait for the application.
+		ctx, cancel := context.WithTimeout(a.context(), a.cmiTimeout)
 		defer cancel()
-		if err := d.handler.PrmEnd(ctx, a.info()); err != nil {
-			d.log.Warnf("device: AR %s: application not ready: %v", a.uuid, err)
-			d.abort(a, pnio.AbortUser, true)
+		if err := d.prmEndCall(ctx, a); err != nil {
+			if !a.ended.Load() {
+				d.log.Warnf("device: AR %s: application not ready: %v", a.uuid, err)
+			}
+			d.requestAbort(a, pnio.AbortUser, true)
 			return
 		}
 		if a.currentState() != ARStateAppReadyPending {
@@ -1054,7 +1005,7 @@ func (d *Device) prmEnd(a *ar) {
 				return
 			}
 			d.log.Warnf("device: AR %s: ApplicationReady: %v", a.uuid, err)
-			d.abort(a, pnio.AbortRPCClientCall, true)
+			d.requestAbort(a, pnio.AbortRPCClientCall, true)
 			return
 		}
 		a.mu.Lock()

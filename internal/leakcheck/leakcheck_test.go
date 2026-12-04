@@ -151,3 +151,26 @@ func TestTogether(t *testing.T) {
 	}
 	Together(0, func(int) { t.Error("called") })
 }
+
+// TestAbandoned tells a held callback apart from another goroutine left.
+func TestAbandoned(t *testing.T) {
+	before := Snapshot()
+	isCallback := func(g Goroutine) bool { return strings.Contains(g.Stack, "leakcheck.blocked") }
+	release := blocked()
+	leaked, callbacks := Abandoned(before, Grace, isCallback)
+	if len(leaked) != 0 || len(callbacks) != 1 {
+		t.Fatalf("leaked %d, callbacks %d, want the one callback", len(leaked), len(callbacks))
+	}
+	// A goroutine that is not the callback is reported once grace ends.
+	other := make(chan struct{})
+	go func() { <-other }()
+	leaked, callbacks = Abandoned(before, 20*time.Millisecond, isCallback)
+	close(other)
+	release()
+	if len(leaked) != 1 || len(callbacks) != 1 {
+		t.Fatalf("leaked %d, callbacks %d, want one of each", len(leaked), len(callbacks))
+	}
+	if left := Wait(before, Grace); len(left) != 0 {
+		t.Fatalf("after both ended:\n%s", Report(left))
+	}
+}

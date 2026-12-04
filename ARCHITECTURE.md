@@ -50,7 +50,11 @@ agent on UDP 161; **`store`**, where a device keeps its permanent state.
 
 Every component starts its goroutines in its constructor and stops them in
 `Close`, which waits for them. Queues are bounded; a full queue drops and
-counts.
+counts. Application code is not the component's: `device.Device`,
+`controller.Controller` and `dcp.Responder` run their callbacks through an
+accounted executor (`internal/guard.Exec`), and their `Close` waits for a
+callback only within its bound (`CloseTimeout`, 5 s by default); a callback
+still running then is abandoned and counted, never joined.
 
 | Component | Goroutines |
 |-----------|------------|
@@ -117,6 +121,13 @@ IOCAR:  Connect ──► Parameterizing ──PrmEnd──► AppReadyPending �
 IOSAR (device access):  Connect ──► Data
 every state ──► Closed   (Release, abort by either side, watchdog, CM activity timeout, DCP reset)
 ```
+
+Every way an AR ends is a request: the first one is admitted (the AR then
+refuses records, alarms and cyclic use at once) and starts the AR's one
+teardown on a goroutine of its own; later requests join it. The teardown
+releases only what this AR holds (its FrameID, scheduler tasks, alarm
+endpoints, submodules and entry), closes the AR's done channel
+(`Device.AbortARDone`), and then reports Closed.
 
 The device validates a Connect block by block and answers a fault with the
 PNIO status of the faulty field (ErrorCode1/ErrorCode2 per IEC 61158-6-10).

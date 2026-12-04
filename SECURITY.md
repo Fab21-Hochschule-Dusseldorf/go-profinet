@@ -199,11 +199,13 @@ or a new IOCAR from the same controller, replaces the old AR (rerun).
 touched, and a refused rerun leaves it as it was. If the AR to replace
 changed while the decision ran, the Connect is refused.
 
-**Close while a decision runs.** `Device.Close` waits for the RPC workers,
-so it returns only after a blocking decision has returned; the decision's
-context ends at once, and an allow after that refuses. A decision may call
-`Device.AbortAR` and the methods that read the device's state; it must not
-call `Close`.
+**Close while a decision runs.** `Device.Close` waits for a blocking
+decision at most `Config.CloseTimeout` (5 s by default); the decision's
+context ends when the RPC server closes, and an allow after that refuses.
+Past the bound the decision is abandoned: it is counted in
+`Stats().Callbacks` until it returns, and what it returns is discarded. A
+decision may call `Device.AbortAR` (which requests the abort and returns),
+the methods that read the device's state, and `Close`.
 
 **Identities.** PROFINET without security class 2 or 3 authenticates nobody.
 `Request.Source` is a network address as the IP stack reports it; the AR

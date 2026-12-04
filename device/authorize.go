@@ -176,6 +176,10 @@ type Stats struct {
 	UnknownFrames uint64
 	// ARs are the counters of the open IOCARs.
 	ARs []ARStats
+	// Callbacks counts the application callbacks the device runs, and
+	// those it stopped waiting for (abandoned): when the AR they ran for
+	// was aborted or when the device closed.
+	Callbacks profinet.CallbackStats
 }
 
 // ARStats are the cyclic counters of one IOCAR.
@@ -192,7 +196,7 @@ type ARStats struct {
 
 // Stats returns the device's counters.
 func (d *Device) Stats() Stats {
-	var s Stats
+	s := Stats{Callbacks: d.exec.Stats()}
 	d.mu.Lock()
 	r := d.dcpR
 	ars := make([]*ar, 0, len(d.ars))
@@ -218,20 +222,39 @@ func (d *Device) Stats() Stats {
 	return s
 }
 
-// AbortAR aborts an application relationship: the device tells its
-// controller with an ERR PDU (reason pnio.AbortUser) and releases what the
-// AR holds. It ends a grant of Config.Authorize. It returns an error
-// matching profinet.ErrNotFound when the device has no such AR. It may be
-// called from Handler methods, Config.Authorize and Config.Events.
+// AbortAR requests the abort of an application relationship: the device
+// tells its controller with an ERR PDU (reason pnio.AbortUser) and
+// releases what the AR holds. It returns once the abort is admitted, not
+// when it is complete: from then on the AR refuses every record, alarm,
+// transition and cyclic use, and its Config.Authorize grant has ended.
+// The release follows on a goroutine of the device, one per AR however
+// many aborts are requested, and Handler.StateChanged reports Closed
+// after it; AbortARDone reports when it is complete. An AR whose abort
+// was admitted is still found until it is released (ARs lists it): a
+// further AbortAR joins that abort and returns nil. It returns an error
+// matching profinet.ErrNotFound when the device has no such AR, also once
+// the AR is released. It may be called from every Handler method,
+// Config.Authorize and Config.Events.
 func (d *Device) AbortAR(uuid rpc.UUID) error {
+	_, err := d.AbortARDone(uuid)
+	return err
+}
+
+// AbortARDone is AbortAR that also returns a channel closed when the AR's
+// resources are released (its FrameID, alarm endpoints, submodules and
+// entry in ARs): the abort is complete. A new AR with the same ARUUID
+// does not wait for it and is not affected by it. The release waits for
+// no application code, so the channel may be waited for from any
+// goroutine, the device's callbacks included; wait with a deadline of
+// your own.
+func (d *Device) AbortARDone(uuid rpc.UUID) (<-chan struct{}, error) {
 	d.mu.Lock()
 	a := d.ars[uuid]
 	d.mu.Unlock()
 	if a == nil {
-		return fmt.Errorf("device: AR %s: %w", uuid, profinet.ErrNotFound)
+		return nil, fmt.Errorf("device: AR %s: %w", uuid, profinet.ErrNotFound)
 	}
-	d.abort(a, pnio.AbortUser, true)
-	return nil
+	return d.requestAbort(a, pnio.AbortUser, true), nil
 }
 
 // authorize asks Config.Authorize, if set, about r. It returns nil when
@@ -244,8 +267,8 @@ func (d *Device) authorize(ctx context.Context, a *ar, r Request) error {
 	if f == nil {
 		return nil
 	}
-	var err error
-	if gerr := guard.Call(func() { err = f(ctx, r) }); gerr != nil {
+	err, gerr := guard.Do(d.exec, nil, func() error { return f(ctx, r) })
+	if gerr != nil {
 		logx.Log(ctx, d.log, logx.Warn, "device: decision failed", "op", r.Op, "source", r.Source, "error", gerr)
 		err = fmt.Errorf("%w: %w", ErrDecisionFailed, gerr)
 	} else if err == nil && (ctx.Err() != nil || a != nil && a.currentState() == ARStateClosed) {
@@ -276,7 +299,7 @@ func (d *Device) decided(r Request, a *ar, st pnio.Status, err error) {
 func (d *Device) emit(e Event) {
 	f := d.cfg.Events
 	e.Time = time.Now()
-	if err := guard.Call(func() { f(e) }); err != nil {
+	if err := d.exec.Call(nil, func() { f(e) }); err != nil && !abandoned(err) {
 		d.log.Warnf("device: Events: %v", err)
 	}
 }

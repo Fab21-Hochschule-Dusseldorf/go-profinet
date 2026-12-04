@@ -237,3 +237,48 @@ func TestStationAndAuditFailures(t *testing.T) {
 		})
 	}
 }
+
+// TestCloseAbandonsAPolicyCallback (C1, C11): Close returns while a
+// Policy.Authorize or Policy.Audit ignores its context and blocks; the
+// callback is counted as abandoned until it returns, and a late allow
+// applies nothing.
+func TestCloseAbandonsAPolicyCallback(t *testing.T) {
+	for _, which := range []string{"Authorize", "Audit"} {
+		t.Run(which, func(t *testing.T) {
+			st := newSpy()
+			entered, gate := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			hold := func() {
+				once.Do(func() { close(entered) })
+				<-gate
+			}
+			pol := Policy{Authorize: func(context.Context, SetRequest) error { hold(); return nil }}
+			if which == "Audit" {
+				pol = Policy{Audit: func(AuditEvent) { hold() }}
+			}
+			r, c, _ := newResponderClient(t, st, ResponderOptions{Policy: pol})
+			go func() { _ = c.SetName(context.Background(), devMAC, "new", true) }()
+			<-entered
+			closed := make(chan struct{})
+			go func() {
+				_ = r.Close()
+				close(closed)
+			}()
+			select {
+			case <-closed:
+			case <-time.After(10 * time.Second):
+				t.Fatal("Close waits for the policy")
+			}
+			if s := r.Stats().Callbacks; s.Abandoned != 1 || s.AbandonedTotal != 1 {
+				t.Fatalf("after Close %+v", s)
+			}
+			close(gate)
+			for r.Stats().Callbacks.Running != 0 {
+				runtime.Gosched()
+			}
+			if which == "Authorize" && st.calls.Load() != 0 {
+				t.Fatal("a late allow was applied")
+			}
+		})
+	}
+}

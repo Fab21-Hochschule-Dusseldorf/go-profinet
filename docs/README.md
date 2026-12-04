@@ -13,6 +13,7 @@
 | [GSDML.md](GSDML.md) | reading, validating and writing GSDML; models |
 | [PI-MEMBERSHIP.md](PI-MEMBERSHIP.md) | what is missing or degraded without PROFIBUS & PROFINET International membership |
 | [CODEGEN.md](CODEGEN.md) | how the GSDML types are generated from the catalog |
+| [upgrading.md](upgrading.md) | what an application changes for a release with breaking changes |
 | [TESTING.md](TESTING.md) | test tiers, the virtual network, writing tests |
 | [COVERAGE.md](COVERAGE.md) | coverage per package |
 | [BENCHMARKS.md](BENCHMARKS.md) | measured performance |

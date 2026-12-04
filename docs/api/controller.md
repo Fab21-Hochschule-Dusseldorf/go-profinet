@@ -156,6 +156,12 @@ type Config struct {
 	// of Controller.DCP (see [Allowlist]). nil restricts nothing. New
 	// keeps a copy. Set it or DCP.Allowed, not both.
 	Allowed *Allowlist
+	// CloseTimeout bounds how long Device.Close and Close wait for
+	// application code: the OnState, OnAlarm and Metrics calls a device's
+	// goroutines still wait for. Close then stops waiting for them: they
+	// are abandoned, counted in Callbacks until they return, and the
+	// device makes no further call to them. Zero means 5 s.
+	CloseTimeout time.Duration
 }
 ```
 
@@ -167,6 +173,9 @@ Config configures a [Controller](#type-controller).
 type Controller struct {
 
 	// lane delivers the log entries to Config.Logger; nil without one.
+
+	// exec runs and accounts for the application callbacks of every
+	// device; the account outlives the devices' ARs and the devices.
 
 	// rpcPort is cfg.RPCPort, validated by New.
 
@@ -196,6 +205,14 @@ func (c *Controller) AddDevice(cfg DeviceConfig) (*Device, error)
 
 AddDevice adds a device and starts its lifecycle.
 
+#### func (Controller) Callbacks
+
+```go
+func (c *Controller) Callbacks() profinet.CallbackStats
+```
+
+Callbacks counts the application callbacks the controller runs for its devices (OnState, OnAlarm, Metrics), and those it stopped waiting for when a device closed.
+
 #### func (Controller) CheckTopology
 
 ```go
@@ -210,7 +227,7 @@ CheckTopology finds the stations of the expected topology with DCP, reads the po
 func (c *Controller) Close() error
 ```
 
-Close releases every AR and stops the controller. It is safe to call more than once and from multiple goroutines; a call made while another is in progress returns at once, before that one has finished. It must not be called from OnState or OnAlarm (see DeviceConfig).
+Close releases every AR and stops the controller. It is safe to call more than once and from multiple goroutines; a call made while another is in progress returns at once, before that one has finished. It closes the devices at once, each as Device.Close does, so it waits for application code at most Config.CloseTimeout, and for the Logger to take the log entries still queued at most one second more; it may be called from OnState or OnAlarm.
 
 #### func (Controller) DCP
 
@@ -269,6 +286,10 @@ type Device struct {
 	// its arrival (guarded by mu); helloWake ends the wait between two
 	// connection attempts.
 
+	// abandon is closed when Close stops waiting for the device's
+	// callbacks (Config.CloseTimeout); met is the controller's Metrics
+	// for the device's goroutines, which abandon ends as well.
+
 }
 ```
 
@@ -296,7 +317,9 @@ ARUUID returns the UUID of the current AR, nil when there is none.
 func (d *Device) Close() error
 ```
 
-Close releases the AR (when established) and stops the lifecycle. The device is removed from the controller. It is safe to call more than once and from multiple goroutines; every call returns when the lifecycle has stopped. It must not be called from OnState or OnAlarm, which run on goroutines Close waits for.
+Close releases the AR (when established) and stops the lifecycle. The device is removed from the controller. It is safe to call more than once and from multiple goroutines; every call returns when the lifecycle has stopped.
+
+Close waits for application code at most Config.CloseTimeout: an OnState, OnAlarm or Metrics call the device's goroutines still wait for may finish within it. Then the device stops waiting for them: they are abandoned (Controller.Callbacks counts them until they return) and the device makes no further call to them; the lifecycle stops and Close returns. So Close may be called from OnState or OnAlarm, or from a goroutine they started.
 
 #### func (Device) ConsumerStatus
 
@@ -515,21 +538,22 @@ type DeviceConfig struct {
 	// OnAlarm receives every alarm, on the alarm goroutine of the AR
 	// and its priority, before the alarm is acknowledged; it must not
 	// block. It may call the methods of the Device and the Controller
-	// that do not wait for the AR (State, Stats, AR, Input, SetOutput);
-	// it must not call Device.Close or Controller.Close, which wait for
-	// the goroutine the callback runs on. One that panics or ends its
-	// goroutine (runtime.Goexit) is logged, and the alarm is acknowledged
-	// as if it had returned.
+	// that do not wait for the AR (State, Stats, AR, Input, SetOutput).
+	// It may call Device.Close or Controller.Close: they stop waiting
+	// for it after Config.CloseTimeout (it is then abandoned) and return.
+	// One that panics or ends its goroutine (runtime.Goexit) is logged,
+	// and the alarm is acknowledged as if it had returned.
 	OnAlarm func(AlarmEvent)
 	// OnState receives every state change, before WaitState returns for
 	// it. It runs on the lifecycle goroutine of the device, one call at
 	// a time and in the order of the changes; the lifecycle goes on
 	// when it returns, so it must not block. It may call the methods of
 	// the Device and the Controller that do not wait for a state
-	// (State, Stats, AR, Input, SetOutput); it must not call
-	// Device.Close or Controller.Close, which wait for the lifecycle
-	// goroutine. One that panics or ends its goroutine (runtime.Goexit)
-	// is logged, and the lifecycle goes on.
+	// (State, Stats, AR, Input, SetOutput). It may call Device.Close or
+	// Controller.Close: they stop waiting for it after
+	// Config.CloseTimeout (it is then abandoned, and the device makes no
+	// further call) and return. One that panics or ends its goroutine
+	// (runtime.Goexit) is logged, and the lifecycle goes on.
 	OnState func(from, to State, err error)
 }
 ```

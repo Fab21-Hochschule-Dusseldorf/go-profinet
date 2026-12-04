@@ -115,9 +115,11 @@ func TestRecordInputTooLong(t *testing.T) {
 	}
 }
 
-// goAbort runs abort in a goroutine Close waits for, and does nothing
-// once Close has begun.
-func TestGoAbortLifecycle(t *testing.T) {
+// requestAbort tears the AR down on a goroutine Close waits for; after
+// Close a request finds the teardown done, and one for an AR Close never
+// saw (none can reach it) tears it down on the caller's goroutine
+// instead of starting one nobody waits for.
+func TestRequestAbortLifecycle(t *testing.T) {
 	n := newNet(t)
 	h := newRecHandler()
 	d, _ := n.device(h)
@@ -127,17 +129,29 @@ func TestGoAbortLifecycle(t *testing.T) {
 	d.mu.Lock()
 	a := d.ars[req.AR.ARUUID]
 	d.mu.Unlock()
-	d.goAbort(a, pnio.AbortAlarmSend, true)
+	d.requestAbort(a, pnio.AbortAlarmSend, true)
 	_ = d.Close()
-	// Close returned: the goroutine is done and the AR closed.
+	// Close returned: the teardown is done and the AR closed.
 	a.mu.Lock()
-	st := a.state
+	st, reason := a.state, a.reason
 	a.mu.Unlock()
-	if st != ARStateClosed {
-		t.Fatalf("state %s after Close", st)
+	if st != ARStateClosed || reason != pnio.AbortAlarmSend {
+		t.Fatalf("state %s, reason %s after Close", st, reason)
 	}
-	// After Close nothing is started (wg.Add would race with Wait).
-	d.goAbort(a, pnio.AbortAlarmSend, true)
+	select {
+	case <-d.requestAbort(a, pnio.AbortUser, true):
+	default:
+		t.Fatal("a request after Close does not find the teardown done")
+	}
+	late := &ar{d: d, typ: pnio.ARTypeIOSAR}
+	select {
+	case <-d.requestAbort(late, pnio.AbortUser, false):
+	default:
+		t.Fatal("the teardown after Close did not run on the caller's goroutine")
+	}
+	if late.state != ARStateClosed {
+		t.Fatalf("late AR in %s", late.state)
+	}
 	d.wg.Wait()
 }
 

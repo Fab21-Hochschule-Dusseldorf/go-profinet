@@ -26,6 +26,123 @@ section ending with a `---` line and no `---` line inside a section.
 
 ---
 
+## v0.29.0
+
+**Date:** 2026-12-04
+**Previous release:** v0.28.2
+
+## Summary
+
+The end of an AR and the shutdown of a device, a controller and a DCP
+responder, for policy 1.8 (CONC-R01, CONC-R02). Each AR has one teardown,
+which every abort request joins; `Device.AbortAR` requests the abort and
+returns, and may be called from every callback. `Close` waits for
+application callbacks only within `CloseTimeout`, then abandons and
+counts them, and may be called from a callback. The Go API is compatible
+(additions only); two behaviours change (Breaking, below;
+[docs/upgrading.md](docs/upgrading.md)).
+
+Policy 1.8 review of go-profinet: this release **closes PN-1 and PN-6**
+(PN-2 and PN-9 were closed in v0.28.2, PN-10 mitigated). It mitigates
+none of the other findings. **Open:** PN-3, PN-4, PN-5, PN-7, PN-8,
+PN-10 (beyond v0.28.2's mitigation), PN-11, PN-12 and PN-13. go-profinet
+is not yet compliant with policy 1.8.
+
+## Changes
+
+### Added
+
+- **`device.Device.AbortARDone(uuid)`**: a channel closed when the AR's
+  teardown has released what it holds (FrameID, scheduler tasks, alarm
+  endpoints, submodules, its entry in `ARs`).
+- **`device.Config.CloseTimeout`** and **`controller.Config.CloseTimeout`**
+  (default 5 s): how long `Close` waits for application callbacks.
+- **`profinet.CallbackStats`** (`Running`, `Abandoned`, `AbandonedTotal`):
+  `device.Stats.Callbacks`, `dcp.ResponderStats.Callbacks` and
+  `controller.Controller.Callbacks()` count the callbacks running and
+  those abandoned.
+
+### Changed
+
+- **One teardown per AR.** Every abort of an AR (`AbortAR`, a Release,
+  the data hold watchdog, the CM activity timer, the controller's ERR PDU,
+  a rerun of the same ARUUID, a DCP Set, ResetToFactory, `Close`) is a
+  request; the first is admitted under the AR's lock and starts the AR's
+  one teardown goroutine, and the others join it. From the admission on
+  the AR refuses records, alarms, transitions and cyclic use, and its
+  `Authorize` grant has ended; `ARs` lists it until it is released. The teardown
+  releases only what this AR holds: a new AR with the same ARUUID keeps
+  its FrameID, endpoints, submodules and entry. Its submodules are free
+  before it leaves `ARs`.
+- **`AlarmAck` and `PrmEnd` of an aborted AR are abandoned** at the
+  admission of its abort, and no further `AlarmAck` of it is delivered.
+- **Application callbacks run accounted.** The device's `Handler`,
+  `Authorize`, `Events`, `Metrics`, `Store.Save`, `ApplyIP` and `SetDHCP`,
+  the controller's `OnState`, `OnAlarm` and `Metrics`, and the DCP
+  responder's `Policy.Authorize` and `Audit` run on goroutines of their
+  own that the component counts; `Close` waits for them at most
+  `CloseTimeout` (the DCP responder does not wait) and then abandons them.
+- `Store.Save` receives the device's context, which `Close` cancels.
+
+### Fixed
+
+- **PN-1**: `Device.AbortAR` called from `Handler.AlarmAck`, as the
+  documentation allowed, waited for the alarm goroutine it ran on: the AR,
+  then `Close`, then the RPC workers stopped for good. Concurrent aborts
+  of one AR could each run the teardown.
+- **PN-6**: `Device.Close`, `controller.Device.Close`,
+  `controller.Controller.Close` and `dcp.Responder.Close` waited without a
+  bound for application code, and `Close` from a callback waited for
+  itself.
+
+### Breaking
+
+None in the API (gorelease: compatible, minor). Behaviour:
+
+- `Device.AbortAR` returns when the abort is admitted, before the AR is
+  released; `AbortARDone` waits for the release. Until then the AR is
+  still found, and a second `AbortAR` joins the abort and returns nil
+  rather than `profinet.ErrNotFound`.
+- `Close` returns after at most `CloseTimeout` while application callbacks
+  still run; they are abandoned and counted, and run on until they return.
+
+docs/upgrading.md says what an application changes.
+
+### Tests
+
+- `internal/guard`: `TestExecCall`, `TestExecAbandon` (C1, C11: a blocked
+  callback is abandoned by its cancel channel and by `Stop`, counted until
+  it returns), `TestExecEndsWhileAbandoned`.
+- `internal/leakcheck`: `Abandoned` tells abandoned callbacks from leaked
+  workers; `TestAbandoned`.
+- `device`: `TestAbortARFromCallbacks` (C2, C4: `AbortAR` from
+  `AlarmAck`, `ReadRecord`, `WriteRecord`, `PrmEnd`, `StateChanged`,
+  `Authorize` and `Events`), `TestAbortARIsARequest`,
+  `TestConcurrentAbortsOneTeardown` (C10: concurrent requests, one
+  teardown, one Closed report), `TestNewIncarnationKeepsItsResources`,
+  `TestRerunWaitsForTheRelease`, `TestCloseAbandonsABlockedCallback`
+  (C4, C11: `ReadRecord`, `AlarmAck`, `StateChanged`, `Authorize`,
+  `Store.Save`), `TestCloseFromCallbacks` (C4: the same seven sites),
+  `TestRequestAbortLifecycle`, `TestAlarmDataAfterAdmission`,
+  `TestAlarmWaitingAtAdmission` (an alarm queued behind the previous one
+  of its priority when the abort is admitted returns `ErrAborted` and is
+  not sent);
+  `TestConnectResources` also refuses a Connect when no alarm reference
+  is free and checks that its FrameID is given back.
+- `controller`: `TestCloseFromOnState` (`Device.Close` and
+  `Controller.Close`), `TestCloseAbandonsOnAlarm`.
+- `dcp`: `TestCloseAbandonsAPolicyCallback` (`Policy.Authorize`, `Audit`).
+- `device` capture replays: the recorded CPU keeps sending its cyclic
+  output frame once the AR is parameterized, as a CPU does (the recorded
+  AR's data hold time is 96 ms); a replay that paused longer had its AR
+  aborted by the device, correctly, and now an abort is admitted at once.
+- C12: the cyclic tasks gain one atomic load per tick (the AR's abort
+  admitted) and no lock, call or allocation;
+  `TestCyclicPathAllocatesNothingUnset` and `TestProviderTickAllocs` pass
+  unchanged.
+
+---
+
 ## v0.28.2
 
 **Date:** 2026-12-04

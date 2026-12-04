@@ -159,6 +159,35 @@ func Wait(before []Goroutine, grace time.Duration) []Goroutine {
 	}
 }
 
+// Abandoned waits, at most grace, until every goroutine started since
+// before is one that callback matches, and returns those that do not
+// (leaked) and those that do (the callbacks). A test of a Close that
+// abandons an application callback holds that callback with a gate,
+// checks that it is the only goroutine left (leaked is empty, callbacks
+// has it), opens the gate and then checks with Wait that none is left.
+func Abandoned(before []Goroutine, grace time.Duration, callback func(Goroutine) bool) (leaked, callbacks []Goroutine) {
+	deadline := time.Now().Add(grace)
+	pause := time.Millisecond
+	for {
+		leaked, callbacks = nil, nil
+		for _, g := range Left(before) {
+			if callback(g) {
+				callbacks = append(callbacks, g)
+			} else {
+				leaked = append(leaked, g)
+			}
+		}
+		if len(leaked) == 0 || !time.Now().Before(deadline) {
+			return leaked, callbacks
+		}
+		runtime.Gosched()
+		time.Sleep(pause)
+		if pause < 50*time.Millisecond {
+			pause *= 2
+		}
+	}
+}
+
 // Report formats the goroutines that were left: one line that names each
 // by where it is and what started it, then the stacks.
 func Report(left []Goroutine) string {

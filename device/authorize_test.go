@@ -16,6 +16,7 @@ import (
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/controller"
 	"github.com/otfabric/go-profinet/dcp"
+	"github.com/otfabric/go-profinet/internal/guard"
 	"github.com/otfabric/go-profinet/pnio"
 	"github.com/otfabric/go-profinet/rpc"
 	"github.com/otfabric/go-profinet/rt"
@@ -396,7 +397,8 @@ func TestAuthorizeLateAllow(t *testing.T) {
 	if h.reads.Load() != 0 {
 		t.Fatal("read while the decision blocks")
 	}
-	if err := d.AbortAR(req.AR.ARUUID); err != nil {
+	released, err := d.AbortARDone(req.AR.ARUUID)
+	if err != nil {
 		t.Fatal(err)
 	}
 	close(release)
@@ -404,18 +406,21 @@ func TestAuthorizeLateAllow(t *testing.T) {
 	if h.reads.Load() != 0 {
 		t.Fatal("a late allow started the read")
 	}
+	// Until its teardown has released it, the AR is found and a further
+	// request joins its abort; afterwards it is gone.
+	<-released
 	if err := d.AbortAR(req.AR.ARUUID); !errors.Is(err, profinet.ErrNotFound) {
-		t.Fatalf("AbortAR of a closed AR: %v", err)
+		t.Fatalf("AbortAR of a released AR: %v", err)
 	}
 	sar := p.ioSAR()
 	sar.AR.ActivityTimeoutFactor = 1 // 100 ms
-	_, err := p.connect(sar)
+	_, err = p.connect(sar)
 	wantStatus(t, err, pnio.Code1CMRPC, pnio.CMRPCStateConflict)
 	if len(d.ARs()) != 0 {
 		t.Fatalf("ARs %+v", d.ARs())
 	}
 	// The error of a late decision, for the application's log.
-	if a := (&Device{cfg: Config{Authorize: allowAllAuthorizer}}); a.authorize(canceled(), nil, Request{}) != ErrLateDecision {
+	if a := (&Device{cfg: Config{Authorize: allowAllAuthorizer}, exec: guard.NewExec()}); a.authorize(canceled(), nil, Request{}) != ErrLateDecision {
 		t.Fatal("late decision")
 	}
 }
@@ -520,7 +525,7 @@ func (h failHandler) ResetToFactory(uint16) dcp.BlockError {
 // goroutine returns to the device, and the deciding methods refuse.
 func TestGuardedHandler(t *testing.T) {
 	for _, kind := range []string{"panic", "goexit"} {
-		g := guardedHandler{failHandler{failing(kind)}, profinet.NopLogger()}
+		g := guardedHandler{failHandler{failing(kind)}, profinet.NopLogger(), guard.NewExec()}
 		ctx := context.Background()
 		if _, err := g.ReadRecord(ctx, RecordRequest{}); asStatus(err, false).Code1 != pnio.RWReadError {
 			t.Errorf("%s ReadRecord: %v", kind, err)
@@ -539,14 +544,14 @@ func TestGuardedHandler(t *testing.T) {
 		g.Signal()
 		g.NameChanged("x", true)
 		g.IPChanged(dcp.IPSuite{}, true)
-		if err := guardApplyIP(func(dcp.IPSuite, bool) error { failing(kind)(); return nil })(dcp.IPSuite{}, true); err == nil {
+		if err := guardApplyIP(g.x, func(dcp.IPSuite, bool) error { failing(kind)(); return nil })(dcp.IPSuite{}, true); err == nil {
 			t.Errorf("%s ApplyIP allowed", kind)
 		}
-		if code := guardSetDHCP(func(dcp.DHCPParameter, bool) dcp.BlockError { failing(kind)(); return 0 })(dcp.DHCPParameter{}, true); code != dcp.BlockErrorSetNotPossible {
+		if code := guardSetDHCP(g.x, func(dcp.DHCPParameter, bool) dcp.BlockError { failing(kind)(); return 0 })(dcp.DHCPParameter{}, true); code != dcp.BlockErrorSetNotPossible {
 			t.Errorf("%s SetDHCP: %s", kind, code)
 		}
 	}
-	if guardApplyIP(nil) != nil || guardSetDHCP(nil) != nil {
+	if guardApplyIP(nil, nil) != nil || guardSetDHCP(nil, nil) != nil {
 		t.Fatal("nil callbacks wrapped")
 	}
 }

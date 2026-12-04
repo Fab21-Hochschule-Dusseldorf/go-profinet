@@ -295,6 +295,13 @@ type Config struct {
 	// Metrics receives the AR state changes, connects, aborts, record
 	// requests and alarms of the device. nil collects nothing.
 	Metrics profinet.Metrics
+	// CloseTimeout bounds how long Close waits for application code: for
+	// the Handler methods, decisions, Events, Metrics and Store calls
+	// still running when Close is called (the StateChanged reports of the
+	// ARs it ends included). Close then stops waiting for them: they are
+	// abandoned, counted in Stats().Callbacks until they return, and what
+	// they return is discarded. Zero means 5 s.
+	CloseTimeout time.Duration
 }
 ```
 
@@ -332,6 +339,8 @@ type Device struct {
 
 	// resetting is set while a DCP ResetToFactory runs: Connects are
 	// refused.
+
+	// frameIDs are the FrameIDs of the output CRs and the AR holding each.
 
 	// diagOwed are the diagnosis alarms of a submodule that were not
 	// delivered (alarms.go, owedDiag).
@@ -374,10 +383,20 @@ type Device struct {
 
 	// wg tracks the device's goroutines; Close waits for them. A
 	// goroutine started after Close began (d.closed) would race with
-	// Wait, so goAbort checks closed under mu.
+	// Wait, so the goroutines started by others than the device's own
+	// check closed or, for an AR's teardown, joined, under mu.
+
+	// tearing are the ARs whose teardown runs (abort.go); Close waits for
+	// them within its bound.
+
+	// exec runs the application's callbacks and accounts for them
+	// (guarded.go): Close stops waiting for them at its bound.
 
 	// connectHook, when a test set it before the first Connect, runs on
 	// the goroutine of a Connect at the stages below.
+
+	// teardownHook, when a test set it before the first abort, runs at the
+	// start of each AR's teardown, on its goroutine.
 
 }
 ```
@@ -406,7 +425,15 @@ ARs returns the application relationships.
 func (d *Device) AbortAR(uuid rpc.UUID) error
 ```
 
-AbortAR aborts an application relationship: the device tells its controller with an ERR PDU (reason pnio.AbortUser) and releases what the AR holds. It ends a grant of Config.Authorize. It returns an error matching profinet.ErrNotFound when the device has no such AR. It may be called from Handler methods, Config.Authorize and Config.Events.
+AbortAR requests the abort of an application relationship: the device tells its controller with an ERR PDU (reason pnio.AbortUser) and releases what the AR holds. It returns once the abort is admitted, not when it is complete: from then on the AR refuses every record, alarm, transition and cyclic use, and its Config.Authorize grant has ended. The release follows on a goroutine of the device, one per AR however many aborts are requested, and Handler.StateChanged reports Closed after it; AbortARDone reports when it is complete. An AR whose abort was admitted is still found until it is released (ARs lists it): a further AbortAR joins that abort and returns nil. It returns an error matching profinet.ErrNotFound when the device has no such AR, also once the AR is released. It may be called from every Handler method, Config.Authorize and Config.Events.
+
+#### func (Device) AbortARDone
+
+```go
+func (d *Device) AbortARDone(uuid rpc.UUID) (<-chan struct{}, error)
+```
+
+AbortARDone is AbortAR that also returns a channel closed when the AR's resources are released (its FrameID, alarm endpoints, submodules and entry in ARs): the abort is complete. A new AR with the same ARUUID does not wait for it and is not affected by it. The release waits for no application code, so the channel may be waited for from any goroutine, the device's callbacks included; wait with a deadline of your own.
 
 #### func (Device) AddDiagnosis
 
@@ -432,7 +459,9 @@ Diagnosis operations are reported in the order they change the state: AddDiagnos
 func (d *Device) Close() error
 ```
 
-Close aborts every AR and stops the device. It is safe to call more than once and from multiple goroutines; a call made while another is in progress returns at once, before that one has finished. It must not be called from a Handler method: it waits for the goroutines that call the handler.
+Close aborts every AR and stops the device. It is safe to call more than once and from multiple goroutines; a call made while another is in progress returns at once, before that one has finished.
+
+Close waits for application code at most Config.CloseTimeout: the ARs are released and the callbacks still running (the StateChanged reports of the ARs it ends included) may finish within it. Then Close stops waiting: the callbacks still running are abandoned (Stats().Callbacks counts them until they return), and no callback starts any more. Close then stops the device's own goroutines, waits at most one second more for the Logger to take the log entries still queued, and returns; a callback it abandoned, and a Logger call still in progress, are the only code of the device that may still run, and what a callback returns changes nothing. Close may be called from a Handler method or another callback, and from a goroutine one started: it does not wait for the callback it is called from beyond the bound.
 
 #### func (Device) DHCP
 
@@ -658,7 +687,9 @@ type Handler interface {
 
 Handler receives what the device leaves to the application. Every method is called on a device goroutine and should return promptly. Embed [NopHandler](#type-nophandler) to implement only some of them.
 
-The goroutines: ReadRecord and WriteRecord run on the workers of the RPC server, several at a time for different controllers; PrmEnd on a goroutine of its own; StateChanged on the goroutine that reports the transitions of the AR; AlarmAck on the alarm goroutine of the AR; Signal, ResetToFactory, NameChanged and IPChanged on the goroutine of the DCP responder. A method may call the methods of the Device that read or set its data (SetInput, Output, ARs, ...). It must not call Device.Close, which waits for these goroutines.
+The goroutines: ReadRecord and WriteRecord run on the workers of the RPC server, several at a time for different controllers; PrmEnd on a goroutine of its own; StateChanged on the goroutine that reports the transitions of the AR; AlarmAck on the alarm goroutine of the AR; Signal, ResetToFactory, NameChanged and IPChanged on the goroutine of the DCP responder. A method may call the methods of the Device that read or set its data (SetInput, Output, ARs, ...), AbortAR, which only requests the abort, and Close, which stops waiting for the method it is called from after Config.CloseTimeout.
+
+The device goroutine waits for a method until it returns, with two exceptions: when the AR's abort is admitted, the alarm goroutine stops waiting for AlarmAck and the PrmEnd goroutine for PrmEnd (as it does when PrmEnd's context ends); and Close stops waiting for every method at its bound. Such a method is abandoned: it goes on running, counted in Stats().Callbacks until it returns, and what it returns is discarded. No further call of the AR (or, after Close, of the device) starts.
 
 Each method of a configured Handler runs on a goroutine of its own while the device goroutine waits for it, so that a method that panics or ends its goroutine (runtime.Goexit) does not take the device goroutine with it. Such a method is logged and counts as a refusal where the method decides: ReadRecord and WriteRecord answer "read error" or "write error", PrmEnd aborts the AR as an error does, ResetToFactory answers BlockErrorSetNotPossible. Where it reports, the device goes on as if it had returned.
 
@@ -961,6 +992,10 @@ type Stats struct {
 	UnknownFrames uint64
 	// ARs are the counters of the open IOCARs.
 	ARs []ARStats
+	// Callbacks counts the application callbacks the device runs, and
+	// those it stopped waiting for (abandoned): when the AR they ran for
+	// was aborted or when the device closed.
+	Callbacks profinet.CallbackStats
 }
 ```
 

@@ -41,8 +41,18 @@ type RecordRequest struct {
 // transitions of the AR; AlarmAck on the alarm goroutine of the AR;
 // Signal, ResetToFactory, NameChanged and IPChanged on the goroutine of
 // the DCP responder. A method may call the methods of the Device that
-// read or set its data (SetInput, Output, ARs, ...). It must not call
-// Device.Close, which waits for these goroutines.
+// read or set its data (SetInput, Output, ARs, ...), AbortAR, which only
+// requests the abort, and Close, which stops waiting for the method it is
+// called from after Config.CloseTimeout.
+//
+// The device goroutine waits for a method until it returns, with two
+// exceptions: when the AR's abort is admitted, the alarm goroutine stops
+// waiting for AlarmAck and the PrmEnd goroutine for PrmEnd (as it does
+// when PrmEnd's context ends); and Close stops waiting for every method
+// at its bound. Such a method is abandoned: it goes on running, counted
+// in Stats().Callbacks until it returns, and what it returns is
+// discarded. No further call of the AR (or, after Close, of the device)
+// starts.
 //
 // Each method of a configured Handler runs on a goroutine of its own while
 // the device goroutine waits for it, so that a method that panics or ends

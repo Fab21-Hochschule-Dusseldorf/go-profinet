@@ -17,6 +17,7 @@ import (
 	"github.com/otfabric/go-profinet/alarm"
 	"github.com/otfabric/go-profinet/dcp"
 	"github.com/otfabric/go-profinet/device"
+	"github.com/otfabric/go-profinet/internal/guard"
 	"github.com/otfabric/go-profinet/l2"
 	"github.com/otfabric/go-profinet/model"
 	"github.com/otfabric/go-profinet/pnio"
@@ -916,7 +917,7 @@ func TestLostAR(t *testing.T) {
 func TestWaitStateAfterOnState(t *testing.T) {
 	var done atomic.Bool
 	entered := make(chan struct{})
-	d := &Device{c: &Controller{log: profinet.NopLogger(), met: profinet.NopMetrics{}}, cfg: DeviceConfig{StationName: "dut",
+	d := &Device{c: &Controller{log: profinet.NopLogger(), met: profinet.NopMetrics{}, exec: guard.NewExec()}, met: profinet.NopMetrics{}, cfg: DeviceConfig{StationName: "dut",
 		OnState: func(_, to State, _ error) {
 			if to == StateResolving {
 				close(entered)

@@ -130,7 +130,8 @@ func (d *Device) findAR(uuid rpc.UUID, sessionKey uint16, checkKey bool) (*ar, e
 	d.mu.Lock()
 	a := d.ars[uuid]
 	d.mu.Unlock()
-	if a == nil || checkKey && a.sessionKey != sessionKey {
+	// An AR whose abort was admitted is gone for the controller.
+	if a == nil || checkKey && a.sessionKey != sessionKey || a.currentState() == ARStateClosed {
 		return nil, &pnio.StatusError{Op: "find AR", Status: pnio.ServiceStatus(pnio.CodePNIO, pnio.Code1CMRPC, pnio.CMRPCARUUIDUnknown)}
 	}
 	a.touch()
@@ -172,7 +173,7 @@ func (d *Device) control(ctx context.Context, from net.Addr, op pnio.OpNum, bloc
 	case op == pnio.OpRelease && c.Type == pnio.BlockReleaseReq && c.Command&pnio.CmdRelease != 0:
 		out := resp.Append(nil)
 		// The response goes out before the AR is torn down.
-		d.goAbort(a, 0, false)
+		d.requestAbort(a, 0, false)
 		return out, nil
 	case op == pnio.OpControl && c.Type == pnio.BlockPrmEndReq && c.Command&pnio.CmdPrmEnd != 0:
 		if err := a.transition(ARStateAppReadyPending); err != nil {

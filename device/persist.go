@@ -4,7 +4,6 @@ package device
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/dcp"
+	"github.com/otfabric/go-profinet/internal/guard"
 	"github.com/otfabric/go-profinet/pnio"
 	"github.com/otfabric/go-profinet/store"
 )
@@ -196,7 +196,13 @@ func (d *Device) saveLocked(change func(p *persisted)) error {
 	if bytes.Equal(b, d.savedRaw) {
 		return nil
 	}
-	if err := d.cfg.Store.Save(context.Background(), d.storeKey, b); err != nil {
+	// The store runs as a callback: one that panics or ends its goroutine
+	// fails the save, and Close stops waiting for one that blocks.
+	err, gerr := guard.Do(d.exec, nil, func() error { return d.cfg.Store.Save(d.ctx, d.storeKey, b) })
+	if gerr != nil {
+		err = gerr
+	}
+	if err != nil {
 		d.log.Warnf("device: save state %q: %v", d.storeKey, err)
 		return fmt.Errorf("device: save state: %w", err)
 	}
