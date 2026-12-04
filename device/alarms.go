@@ -156,6 +156,13 @@ func (d *Device) sendAlarmSeq(ctx context.Context, a *ar, al Alarm, modIdent, su
 		}
 	}()
 	a.mu.Lock()
+	if a.aborting {
+		// The abort was admitted while this alarm waited for the one
+		// before it: the AR takes no further alarm, and the abort, which
+		// closed the alarm waits it found, would not close this one's.
+		a.mu.Unlock()
+		return 0, fmt.Errorf("device: alarm to AR %s: %w", a.uuid, profinet.ErrAborted)
+	}
 	seq := a.alarmSeq[prio]
 	a.alarmSeq[prio] = (seq + 1) & pnio.AlarmSpecSeqMask
 	k := ackKey{high: al.High, seq: seq}

@@ -595,3 +595,52 @@ func TestAlarmDataAfterAdmission(t *testing.T) {
 		t.Fatalf("AlarmAck reported: %v", h.acks)
 	}
 }
+
+// TestAlarmWaitingAtAdmission: an alarm that waits for the one before it
+// of its priority when the AR's abort is admitted is not sent: it returns
+// ErrAborted at once, while the teardown has not yet closed the
+// endpoints, instead of being transmitted and waiting for an AlarmAck
+// nobody delivers.
+func TestAlarmWaitingAtAdmission(t *testing.T) {
+	n := newNet(t)
+	d, _ := n.device(newRecHandler())
+	gate := make(chan struct{})
+	d.teardownHook = func(*ar) { <-gate }
+	defer close(gate)
+	p := n.peer(d, "192.168.0.2", true)
+	req := p.ioCAR()
+	resp := p.establish(req)
+	sent := make(chan struct{}, 1)
+	p.openAlarms(req, resp, func(bool, pnio.AlarmNotification, *alarm.Endpoint) { sent <- struct{}{} })
+	d.mu.Lock()
+	a := d.ars[req.AR.ARUUID]
+	d.mu.Unlock()
+	// The alarm before it holds the priority.
+	a.mu.Lock()
+	a.alarmSem[1] = make(chan struct{}, 1)
+	sem := a.alarmSem[1]
+	a.mu.Unlock()
+	sem <- struct{}{}
+	res := make(chan error, 1)
+	go func() {
+		_, err := d.sendAlarmSeq(context.Background(), a, Alarm{High: true, Type: pnio.AlarmProcess, Slot: 1, Subslot: 1}, 0x10, 0x11)
+		res <- err
+	}()
+	if err := d.AbortAR(req.AR.ARUUID); err != nil {
+		t.Fatal(err)
+	}
+	<-sem // the alarm before it ends with the AR
+	select {
+	case err := <-res:
+		if !errors.Is(err, profinet.ErrAborted) || errors.Is(err, errAlarmOutstanding) {
+			t.Fatalf("err %v", err)
+		}
+	case <-time.After(failSafe):
+		t.Fatal("the alarm waits")
+	}
+	select {
+	case <-sent:
+		t.Fatal("an alarm was sent after the abort was admitted")
+	default:
+	}
+}
