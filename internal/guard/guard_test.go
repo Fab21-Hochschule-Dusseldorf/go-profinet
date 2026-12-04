@@ -44,7 +44,7 @@ func (m failingMetrics) OnRetry(string, int, time.Duration, error)             {
 func TestMetrics(t *testing.T) {
 	for _, fail := range []func(){func() { panic("metrics") }, runtime.Goexit} {
 		log := &countLogger{}
-		m := Metrics(failingMetrics{fail}, log, "test")
+		m := Metrics(failingMetrics{fail}, log, "test", NewExec(), nil)
 		m.OnStateChange("s", "a", "b", nil)
 		m.OnConnect("s", 0, nil)
 		m.OnAbort("s", nil)

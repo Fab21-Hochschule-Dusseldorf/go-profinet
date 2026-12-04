@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-profinet"
+	"github.com/otfabric/go-profinet/alarm"
 	"github.com/otfabric/go-profinet/controller"
 	"github.com/otfabric/go-profinet/ethernet"
 	"github.com/otfabric/go-profinet/pnio"
@@ -574,14 +575,15 @@ func TestConnectResources(t *testing.T) {
 	p := n.peer(d, "192.168.0.2", true)
 	// Every FrameID of class 1 in use.
 	d.mu.Lock()
+	other := &ar{}
 	for id := uint32(pnio.FrameIDRTC1Min); id <= uint32(pnio.FrameIDRTC1Max); id++ {
-		d.frameIDs[uint16(id)] = true
+		d.frameIDs[uint16(id)] = other
 	}
 	d.mu.Unlock()
 	_, err := p.connect(p.ioCAR())
 	wantStatus(t, err, pnio.Code1CMRPC, pnio.CMRPCOutOfMemory)
 	d.mu.Lock()
-	d.frameIDs = map[uint16]bool{0xC123: true}
+	d.frameIDs = map[uint16]*ar{0xC123: other}
 	d.mu.Unlock()
 	// An explicit FrameID in use is replaced by a free one.
 	req := p.ioCAR()
@@ -592,6 +594,30 @@ func TestConnectResources(t *testing.T) {
 	}
 	if resp.IOCRs[1].FrameID != 0xC000 {
 		t.Fatalf("output FrameID 0x%04X", resp.IOCRs[1].FrameID)
+	}
+	// Every alarm reference in use: the Connect is refused and gives back
+	// the FrameID it took.
+	var eps []*alarm.Endpoint
+	for r := uint16(1); r < 0xFFFF; r++ {
+		if ep, err := d.alarms.Open(alarm.EndpointConfig{LocalRef: r, High: true}); err == nil {
+			eps = append(eps, ep)
+		}
+	}
+	d.mu.Lock()
+	before := len(d.frameIDs)
+	d.mu.Unlock()
+	req = p.ioCAR()
+	req.AR.InitiatorObject[11] ^= 0xFF // another controller
+	_, err = p.connect(req)
+	wantStatus(t, err, pnio.Code1CMRPC, pnio.CMRPCOutOfMemory)
+	d.mu.Lock()
+	after := len(d.frameIDs)
+	d.mu.Unlock()
+	if after != before {
+		t.Fatalf("%d FrameIDs in use after the refusal, %d before", after, before)
+	}
+	for _, ep := range eps {
+		ep.Close()
 	}
 	// A closed device refuses connections.
 	_ = d.Close()

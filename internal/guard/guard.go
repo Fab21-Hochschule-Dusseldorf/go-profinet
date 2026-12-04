@@ -54,20 +54,24 @@ func Call(f func()) error {
 // Metrics returns m wrapped so that a method that panics or ends its
 // goroutine (runtime.Goexit) changes nothing the caller does: the failure
 // is logged as who's and the caller goes on. Each call runs on a goroutine
-// of its own; wrap only a Metrics the application configured.
-func Metrics(m profinet.Metrics, log profinet.Logger, who string) profinet.Metrics {
-	return metrics{m, log, who}
+// of its own through x, which accounts for it: once x stops or cancel
+// (nil: none) closes, the caller no longer waits for it and no further
+// call starts. Wrap only a Metrics the application configured.
+func Metrics(m profinet.Metrics, log profinet.Logger, who string, x *Exec, cancel <-chan struct{}) profinet.Metrics {
+	return metrics{m, log, who, x, cancel}
 }
 
 // metrics is the guarded Metrics.
 type metrics struct {
-	m   profinet.Metrics
-	log profinet.Logger
-	who string
+	m      profinet.Metrics
+	log    profinet.Logger
+	who    string
+	x      *Exec
+	cancel <-chan struct{}
 }
 
 func (g metrics) call(f func()) {
-	if err := Call(f); err != nil {
+	if err := g.x.Call(g.cancel, f); err != nil && !errors.Is(err, ErrAbandoned) && !errors.Is(err, ErrStopped) {
 		g.log.Warnf("%s: Metrics: %v", g.who, err)
 	}
 }

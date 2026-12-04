@@ -111,7 +111,7 @@ keeps Prometheus-style counters this way.
 |-----------|--------|----------|
 | `l2.Mux` | `Stats()` | `Received`, `Malformed`, `Unclaimed` (no subscription matched), `Overflow` (a subscription's queue was full), `Sent` |
 | `dcp.Client` | `Malformed()` | DCP frames that did not decode |
-| `dcp.Responder` | `Stats()` | `Identify`, `Get`, `Set`, `Malformed`, `Ignored` (not for this station), `RateLimited`, `Refused` (Set blocks refused, including those answered with "resource error" during another requester's transaction) |
+| `dcp.Responder` | `Stats()` | `Identify`, `Get`, `Set`, `Malformed`, `Ignored` (not for this station), `RateLimited`, `Refused` (Set blocks refused, including those answered with "resource error" during another requester's transaction), `Callbacks` (`Policy.Authorize` and `Policy.Audit` running, and those `Close` abandoned) |
 | `lldp.Agent` | `Sent()`, `Malformed()` | LLDP frames sent, frames that did not decode |
 | `rpc.Client` | `Malformed()`, `Foreign()` | packets that did not decode, packets for a call from another host than the called one (dropped) |
 | `rpc.Server` | `Stats()` | `Requests`, `Retransmits` (answered from the response cache), `Malformed`, `Rejected`, `Busy`, `HandlerFailures` (calls whose handler panicked or called `runtime.Goexit`, answered with a FAULT) |
@@ -121,8 +121,9 @@ keeps Prometheus-style counters this way.
 | `rt.Consumer` | `Stats()` | `Received`, `Stale` (cycle counter did not advance), `Malformed`, `WrongSource`, `Expired` (watchdog), `LastCounter` |
 | `rt.Task` | `Stats()` | `Cycles`, `Missed`, `MaxLateness`, `MeanLateness`, `MinInterval`, `MaxInterval`: the scheduling jitter of a provider or watchdog |
 | `rt.Dispatcher` | `Unknown()` | cyclic frames for no consumer |
-| `device.Device` | `Stats()` | the `dcp.Responder` and `rpc.Server` counters above, `UnknownFrames` (cyclic frames for no AR), and per IOCAR (`ARs`, keyed by `ARInfo.ID`) the `rt.Consumer` and `rt.Provider` counters: output frames from another source, stale, malformed, watchdog expiries |
+| `device.Device` | `Stats()` | the `dcp.Responder` and `rpc.Server` counters above, `UnknownFrames` (cyclic frames for no AR), per IOCAR (`ARs`, keyed by `ARInfo.ID`) the `rt.Consumer` and `rt.Provider` counters: output frames from another source, stale, malformed, watchdog expiries; and `Callbacks` (`profinet.CallbackStats`): the application callbacks running and those abandoned by an AR's abort or by `Close` |
 | `controller.Device` | `Stats()` | `Connects`, `Aborts`, `Alarms`, and the `Provider`, `Consumer` and `Cycle` stats of the current AR |
+| `controller.Controller` | `Callbacks()` | the `OnState`, `OnAlarm` and `Metrics` calls of its devices that run, and those `Close` abandoned |
 | `netstack.Stack` | `Stats()` | `ReceivedIP`, `SentIP`, `BadChecksum`, `Fragments`, `NoSocket`, `Overflow`, `ARPRequests`, `ARPReplys` |
 | `l2/bridge.Bridge` | `Stats(port)` | `Received`, `Sent`, `Local` (delivered to the device), `Forwarded`, `Dropped` (blocked, boundary, full queue), `SendErrs` |
 | `mrp.Entity` | `Status()` | role and acting role, state, ring open, blocked ports, `Transitions`, `TestsSent`, `TestsReceived`, `TopologyChanges`, `LinkChanges`, `Forwarded`, `Malformed` (`device.Device.MRPStatus()` on a device) |

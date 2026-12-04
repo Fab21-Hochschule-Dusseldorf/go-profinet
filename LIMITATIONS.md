@@ -437,6 +437,16 @@ clear by the protocol.
 panics or calls `runtime.Goexit` is answered with a FAULT and counted. What
 such a handler changed before it failed is not undone.
 
+A device, a controller and a DCP responder abandon an application callback
+that is still running when `Close` reaches its bound (`CloseTimeout`,
+since v0.29.0), and a device abandons an `AlarmAck` or `PrmEnd` of an AR
+whose abort was admitted. An abandoned callback goes on running on its own
+goroutine until it returns: the library cannot stop application code, it
+only stops waiting for it. Outside `Close`, a controller's `OnState` and
+`OnAlarm` and a device's other `Handler` methods are still waited for
+without a bound by the goroutine that calls them, and an `rpc.Handler` of a
+standalone `rpc.Server` holds its worker until it returns.
+
 ## Verification
 
 - Interoperability is verified against four open PROFINET implementations

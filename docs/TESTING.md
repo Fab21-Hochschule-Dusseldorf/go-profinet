@@ -55,13 +55,36 @@ Long-lived types: `l2.Mux` and `Subscription`, `dcp.Client`,
 | L7 Response after the request timed out | rpc `TestClientFack` (packets of another sequence number are ignored); dcp `TestClientQueueFull` | a counter of late responses in `rpc.Client` and `dcp.Client` (they are dropped, not counted) | types without requests |
 | L8 Response after reconnect | | controller: no test that an ApplicationReady or alarm of the previous AR cannot complete the new one (the code compares ARUUID and session key) | `rpc` and `dcp`: datagrams, no connection |
 | L9 Callback calls a public method | controller `TestCallbacksMayUseTheDevice` (OnState, OnAlarm); device `TestHandlerMayUseTheDevice`; alarm `TestOnDataMaySend`; lldp `TestOnChangeMayUseTheAgent`; mrp `TestOnChangeMayReadStatus`; store `TestOnRecoverMayUseTheDir`; snmp (the provider of the test MIB reads the agent's statistics in every agent test, `newTestAgent`) | `l2.Matcher`, `rt.Consumer.OnUpdate`, `alarm.EndpointConfig.OnErr` | types without callbacks |
-| L10 Callback calls Close | store `TestOnRecoverMayUseTheDir` (`Dir` has no Close; the callback saves and deletes) | | every other callback: its documentation forbids calling `Close` from it, because `Close` waits for the goroutine the callback runs on (`controller.DeviceConfig`, `device.Handler`, `alarm.EndpointConfig`, `lldp.AgentOptions`, `mrp.Config`) |
+| L10 Callback calls Close | store `TestOnRecoverMayUseTheDir` (`Dir` has no Close; the callback saves and deletes); device `TestCloseFromCallbacks` (every `Handler` method, `Authorize`, `Events`); controller `TestCloseFromOnState` (`Device.Close` and `Controller.Close`) | | the library's own extension points: their documentation forbids calling `Close` from them, because `Close` waits for the goroutine the callback runs on (`alarm.EndpointConfig`, `lldp.AgentOptions`, `mrp.Config`) |
 | L11 Slow callback | alarm `TestSlowApplication`; rt `TestConsumerUpdateOutsideTheLock`; device and controller `TestLoggingLane` (a Logger that takes nothing) | `l2.Matcher`, `rt.Consumer.OnUpdate`, lldp and mrp `OnChange` (documented "must not block", run on the receiving goroutine) | types without callbacks |
 | L12 Queue at capacity | l2 `TestOverflow`; dcp `TestClientQueueFull`, `TestLimiter`, `TestRateLimits`, `TestIdentifyBound`; rpc `TestNewerCallOnExecutingActivityRefused`, `TestServerBusy`; snmp `TestRateLimit`; netstack `TestReceiveFiltering`, `TestARPTableBound`; bridge `TestFDBBoundAndFlush`; vnet `TestQueueOverflow`; lldp `TestAgentTable` | the subscription queue of `mrp.Entity` (counted in the Mux only); a counter for a full LLDP neighbor table and for a full ARP table | |
 | L13 Concurrent sessions | device `TestConcurrentConnects`, `TestTwoConnectsBothAccepted`, `TestConcurrentConnectsOneARUUID`, `TestApplicationReadyFaultFromOtherController`; rpc `TestConcurrentCalls`; e2e (shared device) | | single-session types |
 | L14 Failure during construction | device `TestNewFailureReleases` and controller `TestNewFailureReleases` (each socket failing in turn: the sockets opened before are closed, no goroutine left); dcp `TestNewClientClosedMux`; alarm `TestNewManagerClosedMux`; rt `TestDispatcherClosedMux`; lldp `TestNewAgentErrors`; store `TestDirOpen`, `TestDirFailures`; mrp `TestTestIntervalValidated` | afpacket and bpf: the descriptor after a failed bind; `mrp.New` when the second Subscribe fails | |
 | L15 Shutdown(ctx) | | | no type has a graceful shutdown; `controller.Close` releases every AR first, bounded by `RPCTimeout` |
 | L16 Close racing reconnect | e2e `TestCloseDuringPhase` (Close in every phase of the controller's lifecycle); mrp `TestTimersAfterClose`, `TestCloseWaitsForTimerCallback` (no timer acts after Close) | controller: Close during the backoff wait with a pending Hello wake-up | types without reconnect or timers |
+
+## Callback regression evidence (policy 1.8)
+
+The rows of otfabric/engineering `standards/concurrency.md` (C1 to C12)
+that the tests below cover. The full matrix of every callback (each row,
+or n/a with the reason) is not written yet; this table lists what exists.
+
+| Row | Tests |
+|-----|-------|
+| C1 A callback blocks | device `TestCloseAbandonsABlockedCallback` (ReadRecord, AlarmAck, StateChanged, Authorize, `Store.Save`); controller `TestCloseAbandonsOnAlarm`; dcp `TestCloseAbandonsAPolicyCallback`; guard `TestExecAbandon` |
+| C2 A callback re-enters the API that called it | device `TestAbortARFromCallbacks` (`AbortAR` from every `Handler` method that has an AR, `Authorize` and `Events`; from AlarmAck it deadlocked before v0.29.0), `TestHandlerMayUseTheDevice`; controller `TestCallbacksMayUseTheDevice` |
+| C4 A callback calls Close | device `TestCloseFromCallbacks`; controller `TestCloseFromOnState` |
+| C10 Panic or Goexit | device `TestGuardedHandler`, `TestHandlerGoexitKeepsDevice`, `TestMetricsFailureChangesNothing`; controller `TestCallbackFailures`; dcp `TestStationAndAuditFailures`; guard `TestExecCall` |
+| C11 Shutdown while a callback is abandoned | device `TestCloseAbandonsABlockedCallback`; controller `TestCloseAbandonsOnAlarm`; dcp `TestCloseAbandonsAPolicyCallback`: `Close` returns within `CloseTimeout`, the callback is the only goroutine left and counted (`leakcheck.Abandoned`), and once it returns nothing is left |
+| C12 No callback configured | `TestCyclicPathAllocatesNothingUnset`, rt `TestProviderTickAllocs` |
+
+The end of an AR (one teardown per AR incarnation): device
+`TestAbortARIsARequest` (the abort is admitted at once and refuses the AR;
+the release follows), `TestConcurrentAbortsOneTeardown` (`AbortAR`, the
+watchdog, the controller's ERR PDU, a release and Close at once: one
+teardown, one Closed report), `TestNewIncarnationKeepsItsResources` (a late
+abort of a released AR leaves the new AR with its ARUUID alone),
+`TestRerunWaitsForTheRelease`, `TestRequestAbortLifecycle`.
 
 ## The virtual network
 

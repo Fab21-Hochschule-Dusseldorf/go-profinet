@@ -1119,6 +1119,8 @@ type Responder struct {
 
 	// helloMu guards the running Hello sequence (see StartHello).
 
+	// exec runs the policy's callbacks; Close stops waiting for them.
+
 }
 ```
 
@@ -1138,7 +1140,7 @@ NewResponder starts answering DCP requests on mux.
 func (r *Responder) Close() error
 ```
 
-Close stops the responder. It is safe to call more than once and from multiple goroutines.
+Close stops the responder. It is safe to call more than once and from multiple goroutines. It does not wait for a Policy.Authorize or Policy.Audit still running: that callback is abandoned (counted in Stats().Callbacks until it returns) and what it returns is discarded, so Close may be called from it. The Station's methods are not abandoned: Close waits for the one running.
 
 #### func (Responder) StartHello
 
@@ -1196,6 +1198,10 @@ type ResponderStats struct {
 	RateLimited, Refused uint64
 	// Hello is the number of DCP Hello requests sent.
 	Hello uint64
+	// Callbacks counts the policy's callbacks (Policy.Authorize and
+	// Policy.Audit) that run, and those the responder stopped waiting for
+	// when it closed.
+	Callbacks profinet.CallbackStats
 }
 ```
 

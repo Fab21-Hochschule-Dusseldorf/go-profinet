@@ -112,21 +112,22 @@ type DeviceConfig struct {
 	// OnAlarm receives every alarm, on the alarm goroutine of the AR
 	// and its priority, before the alarm is acknowledged; it must not
 	// block. It may call the methods of the Device and the Controller
-	// that do not wait for the AR (State, Stats, AR, Input, SetOutput);
-	// it must not call Device.Close or Controller.Close, which wait for
-	// the goroutine the callback runs on. One that panics or ends its
-	// goroutine (runtime.Goexit) is logged, and the alarm is acknowledged
-	// as if it had returned.
+	// that do not wait for the AR (State, Stats, AR, Input, SetOutput).
+	// It may call Device.Close or Controller.Close: they stop waiting
+	// for it after Config.CloseTimeout (it is then abandoned) and return.
+	// One that panics or ends its goroutine (runtime.Goexit) is logged,
+	// and the alarm is acknowledged as if it had returned.
 	OnAlarm func(AlarmEvent)
 	// OnState receives every state change, before WaitState returns for
 	// it. It runs on the lifecycle goroutine of the device, one call at
 	// a time and in the order of the changes; the lifecycle goes on
 	// when it returns, so it must not block. It may call the methods of
 	// the Device and the Controller that do not wait for a state
-	// (State, Stats, AR, Input, SetOutput); it must not call
-	// Device.Close or Controller.Close, which wait for the lifecycle
-	// goroutine. One that panics or ends its goroutine (runtime.Goexit)
-	// is logged, and the lifecycle goes on.
+	// (State, Stats, AR, Input, SetOutput). It may call Device.Close or
+	// Controller.Close: they stop waiting for it after
+	// Config.CloseTimeout (it is then abandoned, and the device makes no
+	// further call) and return. One that panics or ends its goroutine
+	// (runtime.Goexit) is logged, and the lifecycle goes on.
 	OnState func(from, to State, err error)
 }
 
@@ -237,6 +238,12 @@ type Device struct {
 	stop    chan struct{}
 	stopped chan struct{}
 	once    sync.Once
+	// abandon is closed when Close stops waiting for the device's
+	// callbacks (Config.CloseTimeout); met is the controller's Metrics
+	// for the device's goroutines, which abandon ends as well.
+	abandon     chan struct{}
+	abandonOnce sync.Once
+	met         profinet.Metrics
 }
 
 type subKey struct {
@@ -389,7 +396,12 @@ func (c *Controller) AddDevice(cfg DeviceConfig) (*Device, error) {
 		iocs:      map[subKey]uint8{},
 		stop:      make(chan struct{}),
 		stopped:   make(chan struct{}),
+		abandon:   make(chan struct{}),
 		helloWake: make(chan struct{}, 1),
+		met:       profinet.NopMetrics{},
+	}
+	if c.cfg.Metrics != nil {
+		d.met = guard.Metrics(c.cfg.Metrics, c.log, "controller", c.exec, d.abandon)
 	}
 	cfg.Model.Each(func(p model.PluggedSubmodule) {
 		k := subKey{p.Slot, p.Submodule.Subslot}
@@ -504,9 +516,9 @@ func (d *Device) setState(to State, err error) {
 	d.c.log.Debugf("controller: %s: %s → %s", d.cfg.StationName, from, to)
 	// OnState runs before WaitState returns, so that a caller of WaitState
 	// sees every callback of the transitions it waited for.
-	d.c.met.OnStateChange(d.cfg.StationName, from.String(), to.String(), err)
+	d.met.OnStateChange(d.cfg.StationName, from.String(), to.String(), err)
 	if f := d.cfg.OnState; f != nil {
-		if gerr := guard.Call(func() { f(from, to, err) }); gerr != nil {
+		if gerr := d.c.exec.Call(d.abandon, func() { f(from, to, err) }); gerr != nil && !abandoned(gerr) {
 			d.c.log.Warnf("controller: %s: OnState: %v", d.cfg.StationName, gerr)
 		}
 	}
@@ -685,10 +697,24 @@ func (d *Device) lost(a *arState, err error) error {
 // Close releases the AR (when established) and stops the lifecycle. The
 // device is removed from the controller. It is safe to call more than
 // once and from multiple goroutines; every call returns when the
-// lifecycle has stopped. It must not be called from OnState or OnAlarm,
-// which run on goroutines Close waits for.
+// lifecycle has stopped.
+//
+// Close waits for application code at most Config.CloseTimeout: an
+// OnState, OnAlarm or Metrics call the device's goroutines still wait for
+// may finish within it. Then the device stops waiting for them: they are
+// abandoned (Controller.Callbacks counts them until they return) and the
+// device makes no further call to them; the lifecycle stops and Close
+// returns. So Close may be called from OnState or OnAlarm, or from a
+// goroutine they started.
 func (d *Device) Close() error {
 	d.once.Do(func() { close(d.stop) })
+	t := time.NewTimer(d.c.cfg.CloseTimeout)
+	select {
+	case <-d.stopped:
+	case <-t.C:
+	}
+	t.Stop()
+	d.abandonOnce.Do(func() { close(d.abandon) })
 	<-d.stopped
 	d.c.mu.Lock()
 	if d.c.devices[d.cfg.StationName] == d {
@@ -744,7 +770,7 @@ func (d *Device) run() {
 				msg = "controller: " + d.cfg.StationName + ": " + msg
 			}
 			d.c.log.Warnf("%s (retry in %s)", msg, backoff.Round(time.Millisecond))
-			d.c.met.OnRetry(d.cfg.StationName, attempt, backoff, err)
+			d.met.OnRetry(d.cfg.StationName, attempt, backoff, err)
 		}
 		// A Hello that arrived while the device was connecting or
 		// running left a wake-up behind: it counts only while the Hello
@@ -996,7 +1022,7 @@ func (d *Device) connect(ctx context.Context, id dcp.Identity) (*arState, error)
 	start := time.Now()
 	resp, err := a.records.Connect(cctx, req)
 	cancel()
-	d.c.met.OnConnect(cfg.StationName, time.Since(start), err)
+	d.met.OnConnect(cfg.StationName, time.Since(start), err)
 	if err != nil {
 		d.c.unregisterAR(a.uuid)
 		return nil, fmt.Errorf("controller: connect %s: %w", cfg.StationName, err)
@@ -1124,10 +1150,10 @@ func (d *Device) alarmData(a *arState, high bool, b []byte) {
 		return
 	}
 	d.alarmsRx.Add(1)
-	d.c.met.OnAlarm(d.cfg.StationName, n.Type.String(), high)
+	d.met.OnAlarm(d.cfg.StationName, n.Type.String(), high)
 	if f := d.cfg.OnAlarm; f != nil {
 		ev := AlarmEvent{Device: d.cfg.StationName, Notification: n, Received: time.Now()}
-		if gerr := guard.Call(func() { f(ev) }); gerr != nil {
+		if gerr := d.c.exec.Call(d.abandon, func() { f(ev) }); gerr != nil && !abandoned(gerr) {
 			d.c.log.Warnf("controller: %s: OnAlarm: %v", d.cfg.StationName, gerr)
 		}
 	}
@@ -1528,7 +1554,7 @@ func (d *Device) teardown(a *arState) {
 	a.fail(nil)
 	if err := a.failErr; err != nil {
 		d.aborts.Add(1)
-		d.c.met.OnAbort(d.cfg.StationName, err)
+		d.met.OnAbort(d.cfg.StationName, err)
 		var status pnio.Status
 		if errors.As(err, new(*rtaError)) {
 			// The device's ERR PDU is answered with "AR alarm.ind(err)",

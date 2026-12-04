@@ -136,7 +136,7 @@ func (d *Device) runPlugs(a *ar) {
 	defer d.wg.Done()
 	for {
 		a.mu.Lock()
-		if len(a.plugs) == 0 || a.state == ARStateClosed {
+		if len(a.plugs) == 0 || a.aborting || a.state == ARStateClosed {
 			a.plugs, a.plugBusy = nil, false
 			a.mu.Unlock()
 			return

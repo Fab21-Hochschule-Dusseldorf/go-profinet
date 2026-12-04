@@ -172,6 +172,13 @@ type Config struct {
 	// Metrics receives the AR state changes, connects, aborts, record
 	// requests and alarms of the device. nil collects nothing.
 	Metrics profinet.Metrics
+	// CloseTimeout bounds how long Close waits for application code: for
+	// the Handler methods, decisions, Events, Metrics and Store calls
+	// still running when Close is called (the StateChanged reports of the
+	// ARs it ends included). Close then stops waiting for them: they are
+	// abandoned, counted in Stats().Callbacks until they return, and what
+	// they return is discarded. Zero means 5 s.
+	CloseTimeout time.Duration
 }
 
 type key struct {
@@ -239,10 +246,11 @@ type Device struct {
 	// refused.
 	resetting bool
 	arSeq     uint64
-	frameIDs  map[uint16]bool
-	records   map[recKey][]byte
-	im        IMData
-	diags     map[key][]pnio.DiagnosisItem
+	// frameIDs are the FrameIDs of the output CRs and the AR holding each.
+	frameIDs map[uint16]*ar
+	records  map[recKey][]byte
+	im       IMData
+	diags    map[key][]pnio.DiagnosisItem
 	// diagOwed are the diagnosis alarms of a submodule that were not
 	// delivered (alarms.go, owedDiag).
 	diagOwed map[key]owedDiag
@@ -298,12 +306,23 @@ type Device struct {
 	cancel context.CancelFunc
 	// wg tracks the device's goroutines; Close waits for them. A
 	// goroutine started after Close began (d.closed) would race with
-	// Wait, so goAbort checks closed under mu.
-	wg sync.WaitGroup
+	// Wait, so the goroutines started by others than the device's own
+	// check closed or, for an AR's teardown, joined, under mu.
+	wg     sync.WaitGroup
+	joined bool
+	// tearing are the ARs whose teardown runs (abort.go); Close waits for
+	// them within its bound.
+	tearing map[*ar]struct{}
+	// exec runs the application's callbacks and accounts for them
+	// (guarded.go): Close stops waiting for them at its bound.
+	exec *guard.Exec
 
 	// connectHook, when a test set it before the first Connect, runs on
 	// the goroutine of a Connect at the stages below.
 	connectHook func(a *ar, stage connectStage)
+	// teardownHook, when a test set it before the first abort, runs at the
+	// start of each AR's teardown, on its goroutine.
+	teardownHook func(a *ar)
 }
 
 // connectStage names a point of a Connect for Device.connectHook.
@@ -376,6 +395,9 @@ func New(cfg Config) (*Device, error) {
 	if cfg.Model.Capabilities.MaxARs == 0 {
 		cfg.Model.Capabilities.MaxARs = 2
 	}
+	if cfg.CloseTimeout <= 0 {
+		cfg.CloseTimeout = 5 * time.Second
+	}
 	log := cfg.Logger
 	var lane *logx.Lane
 	if log == nil || log == profinet.NopLogger() {
@@ -387,18 +409,20 @@ func New(cfg Config) (*Device, error) {
 		log = lane.Logger(log)
 	}
 	// The application's callbacks run guarded: one that panics or ends its
-	// goroutine does not end the device's goroutine that called it
-	// (guarded.go). The defaults are the library's and run as they are.
+	// goroutine does not end the device's goroutine that called it, and
+	// the device stops waiting for one at Close's bound (guarded.go). The
+	// defaults are the library's and run as they are.
+	x := guard.NewExec()
 	var h Handler = NopHandler{}
 	if cfg.Handler != nil {
-		h = guardedHandler{cfg.Handler, log}
+		h = guardedHandler{cfg.Handler, log, x}
 	}
 	var met profinet.Metrics = profinet.NopMetrics{}
 	if cfg.Metrics != nil {
-		met = guard.Metrics(cfg.Metrics, log, "device")
+		met = guard.Metrics(cfg.Metrics, log, "device", x, nil)
 	}
-	cfg.ApplyIP = guardApplyIP(cfg.ApplyIP)
-	cfg.SetDHCP = guardSetDHCP(cfg.SetDHCP)
+	cfg.ApplyIP = guardApplyIP(x, cfg.ApplyIP)
+	cfg.SetDHCP = guardSetDHCP(x, cfg.SetDHCP)
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &Device{
 		cfg:        cfg,
@@ -416,7 +440,7 @@ func New(cfg Config) (*Device, error) {
 		dhcp:       cloneDHCP(cfg.DHCP),
 		ipDHCP:     cfg.IPFromDHCP,
 		ars:        map[rpc.UUID]*ar{},
-		frameIDs:   map[uint16]bool{},
+		frameIDs:   map[uint16]*ar{},
 		records:    map[recKey][]byte{},
 		im:         cfg.IM,
 		storeKey:   cfg.StoreKey,
@@ -431,9 +455,11 @@ func New(cfg Config) (*Device, error) {
 		srSets:     map[[14]byte]*srSet{},
 		replacing:  map[*ar]bool{},
 		connecting: map[rpc.UUID]bool{},
+		tearing:    map[*ar]struct{}{},
 		outputs:    map[key]*ioData{},
 		ctx:        ctx,
 		cancel:     cancel,
+		exec:       x,
 	}
 	d.model.Each(func(p model.PluggedSubmodule) {
 		k := key{p.Slot, p.Submodule.Subslot}
@@ -554,9 +580,20 @@ func (d *Device) startHello() {
 
 // Close aborts every AR and stops the device. It is safe to call more
 // than once and from multiple goroutines; a call made while another is in
-// progress returns at once, before that one has finished. It must not be
-// called from a Handler method: it waits for the goroutines that call
-// the handler.
+// progress returns at once, before that one has finished.
+//
+// Close waits for application code at most Config.CloseTimeout: the ARs
+// are released and the callbacks still running (the StateChanged reports
+// of the ARs it ends included) may finish within it. Then Close stops
+// waiting: the callbacks still running are abandoned (Stats().Callbacks
+// counts them until they return), and no callback starts any more. Close
+// then stops the device's own goroutines, waits at most one second more
+// for the Logger to take the log entries still queued, and returns; a
+// callback it abandoned, and a Logger call still in progress, are the only
+// code of the device that may still run, and what a callback returns
+// changes nothing. Close may be called from a Handler
+// method or another callback, and from a goroutine one started: it does
+// not wait for the callback it is called from beyond the bound.
 func (d *Device) Close() error {
 	d.mu.Lock()
 	if d.closed {
@@ -569,8 +606,42 @@ func (d *Device) Close() error {
 		ars = append(ars, a)
 	}
 	d.mu.Unlock()
+	dones := make([]<-chan struct{}, 0, len(ars))
 	for _, a := range ars {
-		d.abort(a, pnio.AbortDeactivated, true)
+		if done := d.requestAbort(a, pnio.AbortDeactivated, true); done != nil {
+			dones = append(dones, done)
+		}
+	}
+	// Within the bound, the ARs are released and their ends reported
+	// (those aborted before Close as well), and the callbacks end by
+	// themselves; past it, the device no longer waits for any.
+	d.mu.Lock()
+	for a := range d.tearing {
+		ars = append(ars, a)
+	}
+	d.mu.Unlock()
+	bound := time.NewTimer(d.cfg.CloseTimeout)
+	inTime := true
+	for _, a := range ars {
+		if inTime {
+			select {
+			case <-a.finished:
+			case <-bound.C:
+				inTime = false
+			}
+		}
+	}
+	if inTime {
+		select {
+		case <-d.exec.Quiet():
+		case <-bound.C:
+		}
+	}
+	bound.Stop()
+	d.exec.Stop()
+	// The teardowns wait for library work only.
+	for _, done := range dones {
+		<-done
 	}
 	d.cancel()
 	if d.rpcSrv != nil {
@@ -593,6 +664,9 @@ func (d *Device) Close() error {
 	if d.alarms != nil {
 		d.alarms.Close()
 	}
+	d.mu.Lock()
+	d.joined = true
+	d.mu.Unlock()
 	d.wg.Wait()
 	if d.sched != nil {
 		d.sched.Close()

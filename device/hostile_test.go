@@ -196,8 +196,8 @@ func frameIDsInUse(d *Device) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n := 0
-	for _, used := range d.frameIDs {
-		if used {
+	for _, holder := range d.frameIDs {
+		if holder != nil {
 			n++
 		}
 	}
