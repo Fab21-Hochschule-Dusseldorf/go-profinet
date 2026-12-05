@@ -1072,3 +1072,24 @@ func TestTwoConnectsBothAccepted(t *testing.T) {
 		_ = d.Close()
 	}
 }
+
+// TestHoldFromFirstFrame: with HoldFromFirstFrame, an AR whose controller
+// has not sent an output frame yet outlives its data hold time; the CM
+// activity timeout bounds the wait.
+func TestHoldFromFirstFrame(t *testing.T) {
+	n := newNet(t)
+	h := newRecHandler()
+	d, _ := n.device(h, func(c *Config) { c.HoldFromFirstFrame = true })
+	p := n.peer(d, "192.168.0.2", true)
+	req := p.ioCAR()
+	req.AR.ActivityTimeoutFactor = 10 // 1 s
+	for i := range req.IOCRs {
+		req.IOCRs[i].ReductionRatio, req.IOCRs[i].DataHoldFactor = 32, 4 // 128 ms
+	}
+	start := time.Now()
+	p.establish(req)
+	h.waitReason(t, req.AR.ARUUID, pnio.AbortConsumerDHT)
+	if d := time.Since(start); d < 800*time.Millisecond {
+		t.Fatalf("the AR ended after %v, within its data hold time of the first frame", d)
+	}
+}

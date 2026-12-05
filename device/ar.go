@@ -1029,7 +1029,9 @@ func (d *Device) prmEnd(a *ar) {
 			d.log.Debugf("device: %v", err)
 			return
 		}
-		a.consumer.Arm(time.Now())
+		if !d.cfg.HoldFromFirstFrame {
+			a.consumer.Arm(time.Now())
+		}
 	})
 }
 

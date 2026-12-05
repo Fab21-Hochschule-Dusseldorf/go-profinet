@@ -130,6 +130,13 @@ type Config struct {
 	// ApplicationReadyTimeout bounds the ApplicationReady call. Zero
 	// means 6 s (p-net's 3 tries of 2 s).
 	ApplicationReadyTimeout time.Duration
+	// HoldFromFirstFrame starts an AR's output data hold time with the
+	// controller's first output frame, not when the AR is established: a
+	// soft PLC whose task starts late (a just started application, a PLC
+	// in a virtual machine) starts sending after the ApplicationReady, and
+	// would see the AR end at once. Until the first frame, the AR's CMI
+	// activity timeout bounds the wait.
+	HoldFromFirstFrame bool
 	// Store keeps what the device must remember across a restart: the
 	// station name and IP suite of a permanent DCP Set, DHCP options and
 	// the I&M records (persist.go says what and when). At start its values
