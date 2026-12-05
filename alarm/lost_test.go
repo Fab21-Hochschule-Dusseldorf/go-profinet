@@ -16,11 +16,14 @@ import (
 // retransmissions then fail to send times out like an unacknowledged
 // one, with the last send error in its message.
 func TestSendRetransmissionsLost(t *testing.T) {
-	a, b, ea, _ := pair(t, 30*time.Millisecond, 3)
+	// The retransmission timeout outlasts a coarse scheduler tick (about
+	// 16 ms on Windows) many times over: the link goes down before the
+	// retransmissions are due.
+	a, b, ea, _ := pair(t, 300*time.Millisecond, 3)
 	b.ep.SetLinkUp(false) // the peer never sees nor acknowledges it
 	errc := make(chan error, 1)
 	go func() { errc <- ea.Send(context.Background(), []byte("x")) }()
-	waitFor(t, "first transmission", func() bool { return ea.sent.Load() == 1 })
+	waitFor(t, "first transmission", func() bool { return ea.sent.Load() >= 1 })
 	a.ep.SetLinkUp(false) // the retransmissions fail to send
 	select {
 	case err := <-errc:

@@ -111,8 +111,11 @@ func TestAuthorizeRefusesEverySetBlock(t *testing.T) {
 		}
 		denied++
 	}
-	if denied != want || int(r.Stats().Refused) != want {
-		t.Fatalf("audited %d refused %d, want %d", denied, r.Stats().Refused, want)
+	// Each Set brings up to 40 events at once into a queue of 256: those
+	// that do not fit are dropped and counted, not lost unnoticed.
+	obs := r.Stats().Callbacks.Observations
+	if denied+int(obs.Dropped) != want || int(obs.Delivered) != denied || int(r.Stats().Refused) != want {
+		t.Fatalf("audited %d dropped %d refused %d, want %d", denied, obs.Dropped, r.Stats().Refused, want)
 	}
 	if id, err := c.GetIdentity(ctx, devMAC); err != nil || id.NameOfStation != "dev" {
 		t.Fatalf("get %+v %v", id, err)
