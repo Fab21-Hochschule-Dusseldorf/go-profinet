@@ -369,8 +369,10 @@ func (d *Device) Validate() error {
 			}
 			idx := map[pnio.Index]bool{}
 			for _, r := range s.Records {
-				if !r.Index.IsUserIndex() {
-					err = bad("slot %d subslot %d: record index %s outside 0..0x7FFF", m.slot, s.Subslot, r.Index)
+				// the user range, or a profile's (0xB000..0xBFFF: IO-Link's
+				// port parameters at 0xB100, for example)
+				if !r.Index.IsUserIndex() && (r.Index < 0xB000 || r.Index > 0xBFFF) {
+					err = bad("slot %d subslot %d: record index %s outside 0..0x7FFF and 0xB000..0xBFFF", m.slot, s.Subslot, r.Index)
 				}
 				if idx[r.Index] {
 					err = bad("slot %d subslot %d: record index %s twice", m.slot, s.Subslot, r.Index)

@@ -47,6 +47,7 @@ func testModel() *model.Device {
 				Records: []model.Record{
 					{Index: 0x0010, Name: "Mode", Length: 2, Default: []byte{0, 1}},
 					{Index: 0x0011, Name: "Fixed", Length: 1, ReadOnly: true},
+					{Index: 0xB100, Name: "Profile", Length: 2, Default: []byte{0xB1, 0}},
 				}}}}},
 			{Number: 3, Module: model.Module{Name: "IO2", IdentNumber: 0x30, Submodules: []model.Submodule{{Name: "IO2", IdentNumber: 0x31, Subslot: 1, InputLen: 2, OutputLen: 2}}}},
 			{Number: 4, Module: model.Module{Name: "NOIO", IdentNumber: 0x40, Submodules: []model.Submodule{{Name: "NOIO", IdentNumber: 0x41, Subslot: 1}}}},

@@ -198,6 +198,20 @@ func TestRecords(t *testing.T) {
 		t.Fatalf("after rejected write %x", b)
 	}
 	rwCode(write(2, 1, 0x10, []byte{1}), pnio.RWWriteLength, 0)
+	// A declared record outside the user range (a profile's, such as IO-Link's
+	// port parameters 0xB100) is read and written as one inside it; an
+	// undeclared one is refused.
+	if b, err := read(2, 1, 0xB100); err != nil || !bytes.Equal(b, []byte{0xB1, 0}) {
+		t.Fatalf("profile record default %x %v", b, err)
+	}
+	if err := write(2, 1, 0xB100, []byte{0xB1, 7}); err != nil {
+		t.Fatalf("profile record write: %v", err)
+	}
+	if b, _ := read(2, 1, 0xB100); !bytes.Equal(b, []byte{0xB1, 7}) {
+		t.Fatalf("profile record after write %x", b)
+	}
+	rwCode(write(2, 1, 0xB100, []byte{1}), pnio.RWWriteLength, 0)
+	rwCode(write(3, 1, 0xB100, []byte{0xB1, 7}), pnio.RWInvalidIndex, 0)
 	rwCode(write(2, 1, 0x11, []byte{1}), pnio.RWAccessDenied, 0)
 	// A read with a short RecordDataLength is truncated.
 	if b, err := p.rc.Read(ctx, ar, controller.Record{Slot: 2, Subslot: 1, Index: 0x10}, 1); err != nil || !bytes.Equal(b, []byte{4}) {

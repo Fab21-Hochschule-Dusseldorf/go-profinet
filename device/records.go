@@ -133,7 +133,7 @@ func (d *Device) readRecordData(ctx context.Context, a *ar, q pnio.ReadReq) ([]b
 		return b, nil
 	default:
 	}
-	if q.Index.IsUserIndex() {
+	if q.Index.IsUserIndex() || d.declares(q.Slot, q.Subslot, q.Index) {
 		d.mu.Lock()
 		v, ok := d.records[recKey{q.Slot, q.Subslot, q.Index}]
 		v = append([]byte(nil), v...)
@@ -147,6 +147,17 @@ func (d *Device) readRecordData(ctx context.Context, a *ar, q pnio.ReadReq) ([]b
 		info = a.info()
 	}
 	return d.handler.ReadRecord(ctx, RecordRequest{AR: info, API: q.API, Slot: q.Slot, Subslot: q.Subslot, Index: q.Index, Length: q.Length})
+}
+
+// declares reports whether the submodule declares the record (see
+// writeRecordData).
+func (d *Device) declares(slot, subslot uint16, i pnio.Index) bool {
+	sm, ok := d.model.Submodule(slot, subslot)
+	if !ok {
+		return false
+	}
+	_, ok = sm.Record(i)
+	return ok
 }
 
 // writeRecord serves one write.
@@ -225,9 +236,10 @@ func (d *Device) writeRecordData(ctx context.Context, a *ar, q pnio.WriteReq, da
 	if handled, err := d.writeMRP(q, data); handled {
 		return err
 	}
-	if !q.Index.IsUserIndex() {
-		return errInvalidIndex
-	}
+	// A record the submodule declares (its GSDML's ParameterRecordDataItem) is
+	// written whatever its index: a profile's records lie outside the user
+	// range (IO-Link port parameters, 0xB100). Others go to the handler, user
+	// indices only.
 	if r, ok := sm.Record(q.Index); ok {
 		if r.ReadOnly {
 			return rwErr(pnio.RWAccessDenied)
@@ -243,6 +255,9 @@ func (d *Device) writeRecordData(ctx context.Context, a *ar, q pnio.WriteReq, da
 		d.records[recKey{q.Slot, q.Subslot, q.Index}] = append([]byte(nil), data...)
 		d.mu.Unlock()
 		return nil
+	}
+	if !q.Index.IsUserIndex() {
+		return errInvalidIndex
 	}
 	return d.handler.WriteRecord(ctx, req, data)
 }
