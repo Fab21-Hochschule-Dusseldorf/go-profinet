@@ -121,32 +121,35 @@ func (d *Device) writeSNMPRecord(q pnio.WriteReq, data []byte) (handled bool, er
 	if err != nil || c.Validate() != nil {
 		return true, rwErr(pnio.RWInvalidParameter)
 	}
-	// Writes and the reset are serialized by storeMu: each computes the
-	// new access from the one in force, saves it, then applies it.
-	d.storeMu.Lock()
-	defer d.storeMu.Unlock()
-	d.mu.Lock()
-	next := storedSNMP{ReadOnly: d.cfg.SNMP.Community}
-	if d.snmpAdj != nil {
-		next = *d.snmpAdj
-	}
-	d.mu.Unlock()
-	next.Control = c.Control
-	if c.ReadOnlyCommunity != "" {
-		next.ReadOnly = c.ReadOnlyCommunity
-	}
-	if c.ReadWriteCommunity != "" {
-		next.ReadWrite = c.ReadWriteCommunity
-	}
-	if d.cfg.Store != nil {
-		if err := d.saveLocked(func(p *persisted) { s := next; p.SNMP = &s }); err != nil {
-			return true, rwErr(pnio.RWWriteError)
+	// Writes and the reset are serialized by the store's reservation:
+	// each computes the new access from the one in force, saves it, then
+	// applies it.
+	var next storedSNMP
+	err = d.persistApply(func(p *persisted) {
+		d.mu.Lock()
+		next = storedSNMP{ReadOnly: d.cfg.SNMP.Community}
+		if d.snmpAdj != nil {
+			next = *d.snmpAdj
 		}
+		d.mu.Unlock()
+		next.Control = c.Control
+		if c.ReadOnlyCommunity != "" {
+			next.ReadOnly = c.ReadOnlyCommunity
+		}
+		if c.ReadWriteCommunity != "" {
+			next.ReadWrite = c.ReadWriteCommunity
+		}
+		s := next
+		p.SNMP = &s
+	}, func() {
+		d.mu.Lock()
+		d.snmpAdj = &next
+		d.applySNMPLocked()
+		d.mu.Unlock()
+	})
+	if err != nil {
+		return true, storeRWErr(err)
 	}
-	d.mu.Lock()
-	d.snmpAdj = &next
-	d.applySNMPLocked()
-	d.mu.Unlock()
 	d.log.Infof("device: SNMP access set to %s by CIMSNMPAdjust", next.Control)
 	return true, nil
 }
@@ -154,16 +157,10 @@ func (d *Device) writeSNMPRecord(q pnio.WriteReq, data []byte) (handled bool, er
 // resetSNMP returns the SNMP access to the configuration
 // (ResetToFactory of the communication parameters).
 func (d *Device) resetSNMP() error {
-	d.storeMu.Lock()
-	defer d.storeMu.Unlock()
-	if d.cfg.Store != nil {
-		if err := d.saveLocked(func(p *persisted) { p.SNMP = nil }); err != nil {
-			return err
-		}
-	}
-	d.mu.Lock()
-	d.snmpAdj = nil
-	d.applySNMPLocked()
-	d.mu.Unlock()
-	return nil
+	return d.persistApply(func(p *persisted) { p.SNMP = nil }, func() {
+		d.mu.Lock()
+		d.snmpAdj = nil
+		d.applySNMPLocked()
+		d.mu.Unlock()
+	})
 }

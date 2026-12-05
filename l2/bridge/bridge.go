@@ -43,6 +43,7 @@ import (
 
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/ethernet"
+	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/l2"
 )
 
@@ -105,10 +106,14 @@ type PortStats struct {
 
 // Bridge is a learning bridge between the physical ports of a device.
 type Bridge struct {
-	cfg   Config
-	log   profinet.Logger
-	ports []*phys
-	cpu   *vport
+	cfg Config
+	// lane delivers the log entries when the bridge owns it; closeLog
+	// closes it once.
+	lane     *logx.Lane
+	closeLog sync.Once
+	log      profinet.Logger
+	ports    []*phys
+	cpu      *vport
 
 	mu  sync.RWMutex
 	fdb map[ethernet.MAC]fdbEntry
@@ -156,21 +161,20 @@ func New(cfg Config) (*Bridge, error) {
 	if cfg.MaxFDB <= 0 {
 		cfg.MaxFDB = DefaultMaxFDB
 	}
-	log := cfg.Logger
-	if log == nil {
-		log = profinet.NopLogger()
-	}
+	lane, log := logx.Owned(cfg.Logger)
 	ctx, cancel := context.WithCancel(context.Background())
-	b := &Bridge{cfg: cfg, log: log, fdb: map[ethernet.MAC]fdbEntry{}, ctx: ctx, cancel: cancel}
+	b := &Bridge{cfg: cfg, log: log, lane: lane, fdb: map[ethernet.MAC]fdbEntry{}, ctx: ctx, cancel: cancel}
 	seen := map[ethernet.MAC]bool{cfg.MAC: true}
 	for i, p := range cfg.Ports {
 		if p == nil {
 			cancel()
+			logx.CloseOwned(lane, 0)
 			return nil, fmt.Errorf("bridge: port %d is nil: %w", i+1, profinet.ErrInvalidConfig)
 		}
 		mac := p.HardwareAddr()
 		if seen[mac] {
 			cancel()
+			logx.CloseOwned(lane, 0)
 			return nil, fmt.Errorf("bridge: port %d: MAC %s used twice: %w", i+1, mac, profinet.ErrInvalidConfig)
 		}
 		seen[mac] = true
@@ -280,6 +284,7 @@ func (b *Bridge) Close() error {
 		}
 	})
 	b.wg.Wait()
+	b.closeLog.Do(func() { logx.CloseOwned(b.lane, time.Second) })
 	return nil
 }
 

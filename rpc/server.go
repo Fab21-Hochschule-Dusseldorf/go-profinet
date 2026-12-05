@@ -134,8 +134,11 @@ type Server struct {
 	conn  net.PacketConn
 	owned bool
 	opts  ServerOptions
-	log   profinet.Logger
-	boot  uint32
+	// lane delivers the log entries when the server owns it; nil
+	// otherwise.
+	lane *logx.Lane
+	log  profinet.Logger
+	boot uint32
 
 	mu       sync.Mutex
 	handlers map[UUID]registration
@@ -172,16 +175,17 @@ func NewServer(conn net.PacketConn, owned bool, opts ServerOptions) *Server {
 	if opts.HandlerTimeout <= 0 {
 		opts.HandlerTimeout = 30 * time.Second
 	}
-	log := opts.Logger
-	if log == nil {
-		log = profinet.NopLogger()
-	}
+	// The server's goroutines never wait for the Logger: its entries
+	// reach it through a lane the server owns (or the lane of the device
+	// or controller whose Logger it was given).
+	lane, log := logx.Owned(opts.Logger)
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		conn:     conn,
 		owned:    owned,
 		opts:     opts,
 		log:      log,
+		lane:     lane,
 		boot:     bootTime(time.Now()),
 		handlers: make(map[UUID]registration),
 		acts:     make(map[UUID]*serverActivity),
@@ -235,9 +239,14 @@ func (s *Server) Close() error {
 			_ = s.conn.SetReadDeadline(time.Now())
 		}
 		s.wg.Wait()
+		logx.CloseOwned(s.lane, logCloseTimeout)
 	})
 	return err
 }
+
+// logCloseTimeout bounds how long Close waits for the Logger to take the
+// entries still queued.
+const logCloseTimeout = time.Second
 
 func (s *Server) sweep() {
 	defer s.wg.Done()

@@ -93,6 +93,7 @@ func TestAuthorizeConnectRefused(t *testing.T) {
 	if len(d.ARs()) != 0 {
 		t.Fatalf("ARs %+v", d.ARs())
 	}
+	<-d.obs.Drained() // Events are delivered on the observation goroutine
 	got := ev.all()
 	if len(got) != 4 {
 		t.Fatalf("events %+v", got)
@@ -254,6 +255,7 @@ func TestAuthorizeRecordAllowed(t *testing.T) {
 	}
 	id := d.ARs()[0].ID
 	var write *Event
+	<-d.obs.Drained()
 	for _, e := range ev.all() {
 		if e.Kind == EventDecided && e.Op == OpWrite {
 			write = &e
@@ -540,7 +542,6 @@ func TestGuardedHandler(t *testing.T) {
 		if code := g.ResetToFactory(dcp.ResetAllData); code != dcp.BlockErrorSetNotPossible {
 			t.Errorf("%s ResetToFactory: %s", kind, code)
 		}
-		g.StateChanged(ARInfo{}, ARStateNone, ARStateData)
 		g.AlarmAck(ARInfo{}, pnio.AlarmAck{})
 		g.Signal()
 		g.NameChanged("x", true)
@@ -597,6 +598,13 @@ func TestHandlerGoexitKeepsDevice(t *testing.T) {
 	wantStatus(t, p.rc.Write(ctx, req.AR.ARUUID, rec, []byte{0, 5}), pnio.RWWriteError, 0)
 	if err := p.rc.Write(ctx, req.AR.ARUUID, rec, []byte{0, 6}); err != nil {
 		t.Fatalf("next write: %v", err)
+	}
+	// The StateChanged that ended its goroutine is counted as failed on
+	// the observation goroutine, which went on.
+	for deadline := time.Now().Add(failSafe); d.Stats().Callbacks.Observations.Failed != 1; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("observations %+v", d.Stats().Callbacks.Observations)
+		}
 	}
 }
 

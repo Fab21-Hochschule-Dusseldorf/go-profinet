@@ -86,10 +86,21 @@ func (g guardedHandler) prmEnd(ctx context.Context, cancel <-chan struct{}, ar A
 	return err
 }
 
+// StateChanged is never called through the guard: the device delivers
+// it on the observation goroutine (stateChanged).
 func (g guardedHandler) StateChanged(ar ARInfo, from, to ARState) {
-	if err := g.x.Call(nil, func() { g.h.StateChanged(ar, from, to) }); err != nil {
-		g.failed("StateChanged", err)
+	g.h.StateChanged(ar, from, to)
+}
+
+// stateChanged queues a transition for the application's Handler on the
+// observation goroutine, in the order of the transitions; one that does
+// not fit is dropped and counted in Stats().Callbacks.Observations.
+func (d *Device) stateChanged(ev stateEvent) {
+	g, ok := d.handler.(guardedHandler)
+	if !ok {
+		return // NopHandler: nothing to report
 	}
+	d.obs.Post(func() { g.h.StateChanged(ev.info, ev.from, ev.to) })
 }
 
 func (g guardedHandler) AlarmAck(ar ARInfo, ack pnio.AlarmAck) {

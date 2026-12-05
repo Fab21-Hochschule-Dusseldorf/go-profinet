@@ -37,8 +37,12 @@ type Policy struct {
 	Sources int
 	// Audit receives an event for every Set block (ResetToFactory
 	// included), every refused request and every source that starts being
-	// rate-limited. It is called on the responder's goroutine and must
-	// not block. The responder also logs each event at Info level.
+	// rate-limited. It is called on a goroutine of the responder, one
+	// event at a time and in their order, through a bounded queue that
+	// no other goroutine of the responder waits for: an event that does
+	// not fit is dropped and counted in
+	// ResponderStats.Callbacks.Observations, as is a call that panics.
+	// The responder also logs each event at Info level.
 	Audit func(AuditEvent)
 	// Authorize decides each Set block that passed the read-only mode and
 	// the rate limit, before the responder carries it out: name, IP suite,
@@ -50,8 +54,9 @@ type Policy struct {
 	// reasons". A decision that panics, ends its goroutine
 	// (runtime.Goexit), or allows after the responder closed refuses.
 	// It is supplemental: it can only refuse what the responder would do.
-	// It runs on the responder's goroutine, which answers no other DCP
-	// request while it runs; ctx ends when the responder closes. Each
+	// It runs on the responder's Set goroutine: the responder answers
+	// Identify and Get while it runs, and refuses another requester's Set
+	// with BlockErrorResource; ctx ends when the responder closes. Each
 	// decision is audited (AuditDenied when it refused). nil allows every
 	// block, as before.
 	Authorize func(ctx context.Context, r SetRequest) error

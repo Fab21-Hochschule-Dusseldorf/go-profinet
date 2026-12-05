@@ -29,6 +29,12 @@ func (l *lines) Infof(f string, a ...any)  { l.add("INFO", f, a) }
 func (l *lines) Warnf(f string, a ...any)  { l.add("WARN", f, a) }
 func (l *lines) Errorf(f string, a ...any) { l.add("ERROR", f, a) }
 
+func (l *lines) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.all...)
+}
+
 func (l *lines) count(sub string) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -92,12 +98,14 @@ func TestServerGuardsHandler(t *testing.T) {
 	if st := srv.Stats(); st.HandlerFailures != 3 || st.Busy != 0 {
 		t.Fatalf("stats %+v, want 3 handler failures and none busy", st)
 	}
+	// The server logs on a goroutine of its own.
+	waitFor(t, "3 failure lines", func() bool { return log.count("rpc: handler failed") >= 3 })
 	if n := log.count("rpc: handler failed"); n != 3 {
-		t.Fatalf("%d failure lines, want 3: %q", n, log.all)
+		t.Fatalf("%d failure lines, want 3: %q", n, log.snapshot())
 	}
 	for _, want := range []string{"callback panicked: handler panics", "callback ended its goroutine", "after an effect"} {
 		if log.count(want) != 1 {
-			t.Errorf("no line with %q: %q", want, log.all)
+			t.Errorf("no line with %q: %q", want, log.snapshot())
 		}
 	}
 	if effects != 1 {
@@ -123,8 +131,9 @@ func TestServerHandlerErrorLogged(t *testing.T) {
 	if !errors.As(err, &f) || f.Status != StatusFaultUnspec {
 		t.Fatalf("err %v", err)
 	}
+	waitFor(t, "the handler error logged", func() bool { return log.count("WARN rpc: handler error opnum=0") >= 1 })
 	if log.count("WARN rpc: handler error opnum=0") != 1 || log.count("boom") != 1 || log.count("handler failed") != 0 {
-		t.Fatalf("lines %q", log.all)
+		t.Fatalf("lines %q", log.snapshot())
 	}
 	if srv.Stats().HandlerFailures != 0 {
 		t.Fatal("an error counted as a failure")

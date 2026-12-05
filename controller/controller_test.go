@@ -917,7 +917,7 @@ func TestLostAR(t *testing.T) {
 func TestWaitStateAfterOnState(t *testing.T) {
 	var done atomic.Bool
 	entered := make(chan struct{})
-	d := &Device{c: &Controller{log: profinet.NopLogger(), met: profinet.NopMetrics{}, exec: guard.NewExec()}, met: profinet.NopMetrics{}, cfg: DeviceConfig{StationName: "dut",
+	d := &Device{c: &Controller{log: profinet.NopLogger(), met: profinet.NopMetrics{}}, met: profinet.NopMetrics{}, notes: guard.NewFuncQueue(0, nil), cfg: DeviceConfig{StationName: "dut",
 		OnState: func(_, to State, _ error) {
 			if to == StateResolving {
 				close(entered)
@@ -925,6 +925,7 @@ func TestWaitStateAfterOnState(t *testing.T) {
 				done.Store(true)
 			}
 		}}}
+	t.Cleanup(func() { d.notes.Close(time.Second) })
 	go d.setState(StateResolving, nil)
 	<-entered
 	if err := d.WaitState(context.Background(), StateResolving); err != nil {

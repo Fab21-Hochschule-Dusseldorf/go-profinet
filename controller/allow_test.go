@@ -313,6 +313,7 @@ func TestAllowlistRunning(t *testing.T) {
 		t.Fatalf("refusals %+v", rec.list())
 	}
 	requests, asked := dev.Stats().RPC.Requests, auth.count()
+	<-c.obs.Drained() // the Metrics of the requests above
 	met.mu.Lock()
 	records := len(met.events)
 	met.mu.Unlock()
@@ -364,6 +365,7 @@ func TestAllowlistRunning(t *testing.T) {
 	if got, a := dev.Stats().RPC.Requests, auth.count(); got != requests || a != asked {
 		t.Fatalf("the device received %d requests and was asked %d times after the refusals", got-requests, a-asked)
 	}
+	<-c.obs.Drained()
 	met.mu.Lock()
 	n2 := len(met.events)
 	met.mu.Unlock()

@@ -85,6 +85,9 @@ type Agent struct {
 
 	// silent stops the transmission (SetTransmit).
 
+	// notes delivers OnChange (nil without one); lane the log entries
+	// when the agent owns it.
+
 }
 ```
 
@@ -120,7 +123,7 @@ Clear forgets every neighbor, for example when the link went down.
 func (a *Agent) Close()
 ```
 
-Close stops the agent's periodic transmission and its reception. It is safe to call more than once and from multiple goroutines. It must not be called from OnChange: it waits for the agent's goroutines.
+Close stops the agent's periodic transmission and its reception. It is safe to call more than once and from multiple goroutines. It waits at most one second for an OnChange call in progress or pending; past it, the call is abandoned (counted in Notifications), so Close may be called from OnChange.
 
 #### func (Agent) Latest
 
@@ -145,6 +148,14 @@ func (a *Agent) Neighbors() []Neighbor
 ```
 
 Neighbors returns the neighbors whose information has not expired, ordered by chassis and port ID.
+
+#### func (Agent) Notifications
+
+```go
+func (a *Agent) Notifications() profinet.ObservationStats
+```
+
+Notifications counts the OnChange calls: delivered, coalesced into a pending one (Dropped), failed, and abandoned by Close.
 
 #### func (Agent) SendNow
 
@@ -198,15 +209,17 @@ type AgentOptions struct {
 	MaxNeighbors int
 	// OnChange is called after the neighbor table changed: a frame
 	// arrived (new or refreshed information), a neighbor expired or left
-	// (TTL 0), or Clear was called. It runs on the agent's receiving
-	// goroutine and, when Neighbors, Latest or Clear found the change,
-	// on the goroutine that called them; calls may overlap. It is never
-	// called with the agent's lock held and must not block. It may call
-	// the agent's other methods; it must not call Close, which waits
-	// for the goroutine the callback runs on. A run-time failure in it is
-	// not recovered.
+	// (TTL 0), or Clear was called. It runs on a notification goroutine
+	// of the agent, one call at a time, which none of the agent's other
+	// goroutines waits for: changes made while it runs lead to one more
+	// call once it returns (they are coalesced). It is never called with
+	// the agent's lock held and may call the agent's methods, Close
+	// included. One that panics or ends its goroutine (runtime.Goexit)
+	// is counted (Notifications) and the next change is reported.
 	OnChange func()
-	Logger   profinet.Logger
+	// Logger receives diagnostics, on a goroutine of the agent through a
+	// bounded queue (profinet.Logger). nil logs nothing.
+	Logger profinet.Logger
 }
 ```
 

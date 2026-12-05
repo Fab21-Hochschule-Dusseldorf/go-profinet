@@ -14,9 +14,6 @@ package guard
 import (
 	"errors"
 	"fmt"
-	"time"
-
-	"github.com/otfabric/go-profinet"
 )
 
 // ErrGoexit reports a callback that ended its goroutine (runtime.Goexit,
@@ -49,53 +46,4 @@ func Call(f func()) error {
 		returned = true
 	}()
 	return <-done
-}
-
-// Metrics returns m wrapped so that a method that panics or ends its
-// goroutine (runtime.Goexit) changes nothing the caller does: the failure
-// is logged as who's and the caller goes on. Each call runs on a goroutine
-// of its own through x, which accounts for it: once x stops or cancel
-// (nil: none) closes, the caller no longer waits for it and no further
-// call starts. Wrap only a Metrics the application configured.
-func Metrics(m profinet.Metrics, log profinet.Logger, who string, x *Exec, cancel <-chan struct{}) profinet.Metrics {
-	return metrics{m, log, who, x, cancel}
-}
-
-// metrics is the guarded Metrics.
-type metrics struct {
-	m      profinet.Metrics
-	log    profinet.Logger
-	who    string
-	x      *Exec
-	cancel <-chan struct{}
-}
-
-func (g metrics) call(f func()) {
-	if err := g.x.Call(g.cancel, f); err != nil && !errors.Is(err, ErrAbandoned) && !errors.Is(err, ErrStopped) {
-		g.log.Warnf("%s: Metrics: %v", g.who, err)
-	}
-}
-
-func (g metrics) OnStateChange(station, from, to string, err error) {
-	g.call(func() { g.m.OnStateChange(station, from, to, err) })
-}
-
-func (g metrics) OnConnect(station string, d time.Duration, err error) {
-	g.call(func() { g.m.OnConnect(station, d, err) })
-}
-
-func (g metrics) OnAbort(station string, err error) {
-	g.call(func() { g.m.OnAbort(station, err) })
-}
-
-func (g metrics) OnRecord(station, op string, index uint16, d time.Duration, err error) {
-	g.call(func() { g.m.OnRecord(station, op, index, d, err) })
-}
-
-func (g metrics) OnAlarm(station, typ string, high bool) {
-	g.call(func() { g.m.OnAlarm(station, typ, high) })
-}
-
-func (g metrics) OnRetry(station string, attempt int, wait time.Duration, err error) {
-	g.call(func() { g.m.OnRetry(station, attempt, wait, err) })
 }

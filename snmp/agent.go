@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-profinet"
+	"github.com/otfabric/go-profinet/internal/logx"
 )
 
 // Port is the UDP port of an SNMP agent (RFC 3417 section 3.1).
@@ -141,8 +142,10 @@ type Agent struct {
 	// communities are the digests of the communities accepted; none
 	// drops every request.
 	communities atomic.Pointer[[][sha256.Size]byte]
-	log         profinet.Logger
-	c           counters
+	// lane delivers the log entries when the agent owns it.
+	lane *logx.Lane
+	log  profinet.Logger
+	c    counters
 
 	// lim guards the token bucket.
 	lim    sync.Mutex
@@ -177,11 +180,9 @@ func NewAgent(conn net.PacketConn, owned bool, cfg Config) (*Agent, error) {
 	if cfg.Burst <= 0 {
 		cfg.Burst = DefaultBurst
 	}
-	a := &Agent{conn: conn, owned: owned, cfg: cfg, log: cfg.Logger, tokens: float64(cfg.Burst)}
+	a := &Agent{conn: conn, owned: owned, cfg: cfg, tokens: float64(cfg.Burst)}
+	a.lane, a.log = logx.Owned(cfg.Logger)
 	_ = a.SetCommunities(cfg.Community)
-	if a.log == nil {
-		a.log = profinet.NopLogger()
-	}
 	return a, nil
 }
 
@@ -321,6 +322,7 @@ func (a *Agent) Close() error {
 	_ = a.conn.SetReadDeadline(pastDeadline)
 	a.mu.Unlock()
 	a.serveWG.Wait()
+	logx.CloseOwned(a.lane, time.Second)
 	if a.owned {
 		return a.conn.Close()
 	}

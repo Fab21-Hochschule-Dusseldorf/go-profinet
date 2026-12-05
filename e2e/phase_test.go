@@ -164,13 +164,25 @@ func TestChaosStartupFrames(t *testing.T) {
 	}
 }
 
-// TestChaosAlarmAckLoss loses every other RTA ACK and every other RTA
-// DATA PDU in both directions (the alarms of the device and the
-// AlarmAcks of the controller) while the device sends alarms. Every
+// TestChaosAlarmAckLoss loses every other RTA ACK, every other RTA DATA
+// PDU, or every third of both, in both directions (the alarms of the
+// device and the AlarmAcks of the controller) while the device sends
+// alarms. Every
 // SendAlarm must succeed by retransmission, the controller must see each
 // alarm exactly once, and the AR must survive.
 func TestChaosAlarmAckLoss(t *testing.T) {
-	for _, classes := range [][]string{{"rta-ack"}, {"rta-data"}, {"rta-ack", "rta-data"}} {
+	// Every other frame of one class is lost; of both classes, every
+	// third. A retransmitted DATA and its ACK alternate on the wire, so
+	// with both classes counted, losing every other frame can lose every
+	// ACK of an exchange while each DATA arrives (the period-2 counter
+	// locks onto it): no RTA implementation completes that, whatever its
+	// timing. Every third frame loses a third of both classes and cannot
+	// lock onto a two-frame exchange.
+	for _, c := range []struct {
+		every   int64
+		classes []string
+	}{{2, []string{"rta-ack"}}, {2, []string{"rta-data"}}, {3, []string{"rta-ack", "rta-data"}}} {
+		classes := c.classes
 		t.Run(fmt.Sprint(classes), func(t *testing.T) {
 			base := runtime.NumGoroutine()
 			func() {
@@ -196,9 +208,9 @@ func TestChaosAlarmAckLoss(t *testing.T) {
 					return len(ars) == 1 && ars[0].State == device.ARStateData
 				})
 				ar := cd.ARUUID()
-				// One counter for both directions: every other frame of the
-				// classes is lost, whoever sends it.
-				faults := vnet.Faults{Loss: 1, Match: everyNth(2, classes...)}
+				// One counter for both directions: every c.every-th frame
+				// of the classes is lost, whoever sends it.
+				faults := vnet.Faults{Loss: 1, Match: everyNth(c.every, classes...)}
 				eps := []*vnet.Endpoint{dn.ep, cn.ep}
 				for _, ep := range eps {
 					ep.SetFaults(faults)

@@ -125,10 +125,16 @@ type Allowlist struct {
 	// suboption); empty allows every block of an allowed DCP Set. Only
 	// Config.Allowed uses it; a RecordClient sends no DCP.
 	DCPBlocks []dcp.BlockID
-	// Refused receives a fact for each request the allow-list refused,
-	// on the goroutine of the call, before the call returns: the
-	// application's goroutine, or the lifecycle goroutine of a device.
-	// It must not block. One that panics or ends its goroutine
+	// Refused receives a fact for each request the allow-list refused.
+	// A request the application made (a RecordClient's, a Device's
+	// ReadRecord, WriteRecord or Reparameterize) is reported on the
+	// goroutine of the call, before the call returns. A request of a
+	// controller's own goroutines (the lifecycle of a device, its alarm
+	// handling) is reported on the controller's observation goroutine, in
+	// the order of the refusals, through the bounded queue it shares with
+	// Config.Metrics: none of its goroutines waits for Refused, and a
+	// refusal that does not fit is dropped and counted in
+	// Controller.Callbacks. One that panics or ends its goroutine
 	// (runtime.Goexit) is logged, and the refusal stands.
 	Refused func(Refusal)
 }
@@ -200,6 +206,33 @@ type allow struct {
 	read, write []IndexRange
 	refused     func(Refusal)
 	log         profinet.Logger
+	// obs, when set, delivers to refused the refusals of the
+	// controller's own goroutines (ownContext), on its goroutine; the
+	// others reach refused on the caller's goroutine, the application's.
+	obs *guard.Queue[func()]
+}
+
+// ownKey marks the context of the controller's own goroutines.
+type ownKey struct{}
+
+// ownContext returns ctx marked as the context of the controller's own
+// goroutines (a device's lifecycle, its alarm handling): a refusal made
+// on them reaches Refused on the observation goroutine.
+func ownContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownKey{}, true)
+}
+
+// owned reports whether ctx is one of the controller's own goroutines.
+func owned(ctx context.Context) bool {
+	own, _ := ctx.Value(ownKey{}).(bool)
+	return own
+}
+
+// observe makes l deliver its refusals through q.
+func (l *allow) observe(q *guard.Queue[func()]) {
+	if l != nil {
+		l.obs = q
+	}
 }
 
 // newAllow validates and copies a; log receives the refusals.
@@ -287,6 +320,10 @@ func (l *allow) report(ctx context.Context, r Refusal) {
 		return
 	}
 	r.Time = time.Now()
+	if l.obs != nil && owned(ctx) {
+		l.obs.Post(func() { f(r) })
+		return
+	}
 	if gerr := guard.Call(func() { f(r) }); gerr != nil {
 		logx.Log(ctx, l.log, logx.Warn, "controller: Allowlist.Refused failed", "error", gerr)
 	}

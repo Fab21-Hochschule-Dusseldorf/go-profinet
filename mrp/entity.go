@@ -14,6 +14,8 @@ import (
 
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/ethernet"
+	"github.com/otfabric/go-profinet/internal/guard"
+	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/l2"
 )
 
@@ -136,14 +138,17 @@ type Config struct {
 	// Profile is the timer profile; zero means Profile200.
 	Profile Profile
 	// OnChange is called after the ring state or a port state changed.
-	// It runs on the entity's goroutines (the link poll, the receiver
-	// of each ring port, a timer); calls may overlap. It is never
-	// called with the entity's lock held and must not block. It may
-	// call Status; it must not call Close, which waits for the
-	// goroutine the callback runs on. A run-time failure in it is not
-	// recovered.
+	// It runs on a notification goroutine of the entity, one call at a
+	// time, which the ring state machine never waits for: changes made
+	// while it runs lead to one more call once it returns (they are
+	// coalesced). It is never called with the entity's lock held and may
+	// call Status and Close. One that panics or ends its goroutine
+	// (runtime.Goexit) is counted (Notifications) and the next change is
+	// reported.
 	OnChange func()
-	Logger   profinet.Logger
+	// Logger receives diagnostics, on a goroutine of the entity through a
+	// bounded queue (profinet.Logger). nil logs nothing.
+	Logger profinet.Logger
 }
 
 // Status is the state of an entity.
@@ -170,9 +175,15 @@ type Status struct {
 
 // Entity is a running MRP client or manager.
 type Entity struct {
-	cfg  Config
-	log  profinet.Logger
-	subs [2]*l2.Subscription
+	cfg Config
+	log profinet.Logger
+	// notes delivers OnChange (nil without one); lane the log entries
+	// when the entity owns it.
+	notes *guard.Queue[func()]
+	lane  *logx.Lane
+	subs  [2]*l2.Subscription
+
+	closeOnce sync.Once
 
 	mu sync.Mutex
 	// acting is RoleManager or RoleClient: an automatic manager changes
@@ -275,9 +286,6 @@ func (cfg Config) normalized() (Config, error) {
 			return cfg, fmt.Errorf("mrp: profile %q: interval %v outside 0 to %v: %w", cfg.Profile.Name, d, maxFrameInterval, profinet.ErrInvalidConfig)
 		}
 	}
-	if cfg.Logger == nil {
-		cfg.Logger = profinet.NopLogger()
-	}
 	return cfg, nil
 }
 
@@ -292,11 +300,21 @@ func New(cfg Config) (*Entity, error) {
 	if cfg.Role != RoleClient {
 		acting = RoleManager
 	}
-	e := &Entity{cfg: cfg, acting: acting, log: cfg.Logger, state: StateACStat1, ringOpen: true, start: time.Now(), ctx: ctx, cancel: cancel, testNow: make(chan struct{}, 1)}
+	e := &Entity{cfg: cfg, acting: acting, state: StateACStat1, ringOpen: true, start: time.Now(), ctx: ctx, cancel: cancel, testNow: make(chan struct{}, 1)}
+	e.lane, e.log = logx.Owned(cfg.Logger)
+	e.cfg.Logger = e.log
+	if cfg.OnChange != nil {
+		// One pending call at most: the changes made while OnChange runs
+		// are reported by one more call.
+		log := e.log
+		e.notes = guard.NewFuncQueue(1, func(err error) { log.Warnf("mrp: OnChange: %v", err) })
+	}
 	for i, m := range cfg.Ports {
-		s, err := m.Subscribe(l2.MatchEtherType(EtherType), 256)
+		s, err := m.SubscribeSelector(l2.Selector{EtherTypes: []ethernet.EtherType{EtherType}}, 256)
 		if err != nil {
 			cancel()
+			e.notes.Close(0)
+			logx.CloseOwned(e.lane, 0)
 			for _, o := range e.subs {
 				if o != nil {
 					o.Close()
@@ -323,10 +341,11 @@ func New(cfg Config) (*Entity, error) {
 
 // Close stops the entity. The ring ports keep their last state: once
 // Close has returned the entity changes no port state, flushes nothing
-// and calls OnChange no more, also not from a timer that was already
-// due. It is safe to call more than once and from multiple goroutines.
-// It must not be called from OnChange: it waits for the goroutine that
-// runs the callback.
+// and starts no OnChange call any more, also not from a timer that was
+// already due. It is safe to call more than once and from multiple
+// goroutines. It waits at most one second for an OnChange call in
+// progress or pending; past it, the call is abandoned (counted in
+// Notifications), so Close may be called from OnChange.
 func (e *Entity) Close() error {
 	e.cancel()
 	e.mu.Lock()
@@ -348,8 +367,17 @@ func (e *Entity) Close() error {
 	// under mu, or was counted in timers before the lock above was
 	// taken: it ends before Close returns.
 	e.timers.Wait()
+	e.closeOnce.Do(func() {
+		end := time.Now().Add(time.Second)
+		e.notes.Close(time.Until(end))
+		logx.CloseOwned(e.lane, time.Until(end))
+	})
 	return nil
 }
+
+// Notifications counts the OnChange calls: delivered, coalesced into a
+// pending one (Dropped), failed, and abandoned by Close.
+func (e *Entity) Notifications() profinet.ObservationStats { return e.notes.Stats() }
 
 // Status returns the entity's state.
 func (e *Entity) Status() Status {
@@ -360,9 +388,11 @@ func (e *Entity) Status() Status {
 		LinkChanges: e.linkChanges.Load(), Forwarded: e.forwarded.Load(), Malformed: e.malformed.Load()}
 }
 
+// changed queues a call of OnChange, unless one is pending already: the
+// state machine never waits for it.
 func (e *Entity) changed() {
-	if e.cfg.OnChange != nil {
-		e.cfg.OnChange()
+	if f := e.cfg.OnChange; f != nil {
+		e.notes.Post(f)
 	}
 }
 

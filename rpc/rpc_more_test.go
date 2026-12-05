@@ -403,9 +403,7 @@ func TestClientSendErrors(t *testing.T) {
 	if r := wait(t, ch); r.err != nil {
 		t.Fatalf("response: %v", r.err)
 	}
-	if !log.has("DEBUG rpc: send ack") {
-		t.Fatalf("log %v", log.msgs)
-	}
+	waitFor(t, "log line", func() bool { return log.has("DEBUG rpc: send ack") })
 }
 
 // A Close that closes the socket while a call retransmits makes the call

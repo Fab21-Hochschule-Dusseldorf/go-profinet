@@ -20,6 +20,7 @@ import (
 	"github.com/otfabric/go-profinet/dcp"
 	"github.com/otfabric/go-profinet/ethernet"
 	"github.com/otfabric/go-profinet/internal/guard"
+	"github.com/otfabric/go-profinet/internal/hook"
 	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/model"
 	"github.com/otfabric/go-profinet/pnio"
@@ -109,25 +110,22 @@ type DeviceConfig struct {
 	// together do not reconnect together; zero waits exactly.
 	ReconnectMin, ReconnectMax time.Duration
 	ReconnectJitter            float64
-	// OnAlarm receives every alarm, on the alarm goroutine of the AR
-	// and its priority, before the alarm is acknowledged; it must not
-	// block. It may call the methods of the Device and the Controller
-	// that do not wait for the AR (State, Stats, AR, Input, SetOutput).
-	// It may call Device.Close or Controller.Close: they stop waiting
-	// for it after Config.CloseTimeout (it is then abandoned) and return.
-	// One that panics or ends its goroutine (runtime.Goexit) is logged,
-	// and the alarm is acknowledged as if it had returned.
+	// OnAlarm receives the alarms of the device after the controller
+	// acknowledged them. OnAlarm and OnState run on the device's
+	// notification goroutine, one call at a time and in the order of the
+	// alarms and state changes, through a bounded queue that no goroutine
+	// of the controller waits for: a call that blocks delays only the
+	// notifications after it. A notification that does not fit is
+	// dropped and counted in Stats().Notifications, so a gap is visible
+	// there; one whose call panics or ends its goroutine
+	// (runtime.Goexit) is counted as failed and logged. They may call
+	// any method of the Device and the Controller, Close included: Close
+	// stops waiting for them after Config.CloseTimeout (the call in
+	// progress is then abandoned) and returns.
 	OnAlarm func(AlarmEvent)
-	// OnState receives every state change, before WaitState returns for
-	// it. It runs on the lifecycle goroutine of the device, one call at
-	// a time and in the order of the changes; the lifecycle goes on
-	// when it returns, so it must not block. It may call the methods of
-	// the Device and the Controller that do not wait for a state
-	// (State, Stats, AR, Input, SetOutput). It may call Device.Close or
-	// Controller.Close: they stop waiting for it after
-	// Config.CloseTimeout (it is then abandoned, and the device makes no
-	// further call) and return. One that panics or ends its goroutine
-	// (runtime.Goexit) is logged, and the lifecycle goes on.
+	// OnState receives the state changes, on the notification goroutine
+	// as OnAlarm does, before WaitState returns for them. A change whose
+	// notification was dropped does not hold WaitState.
 	OnState func(from, to State, err error)
 }
 
@@ -194,6 +192,9 @@ type DeviceStats struct {
 	Consumer rt.ConsumerStats
 	Cycle    rt.TaskStats
 	Alarms   uint64
+	// Notifications counts the OnState and OnAlarm calls: delivered,
+	// dropped (a gap), failed and abandoned at Close.
+	Notifications profinet.ObservationStats
 }
 
 // Device is a device of the controller.
@@ -216,10 +217,16 @@ type Device struct {
 	srAck     rt.DataStatus
 	srAckSeen bool
 	waiters   []chan struct{}
-	// notified is the last state whose OnState callback has run: WaitState
-	// waits for it. setMu orders the transitions and their callbacks.
-	notified State
-	setMu    sync.Mutex
+	// notified is the last state whose OnState callback has run (or was
+	// dropped): WaitState waits for it. seq numbers the transitions and
+	// notifiedSeq is that of notified. setMu orders the transitions and
+	// the queueing of their callbacks.
+	notified    State
+	seq         uint64
+	notifiedSeq uint64
+	setMu       sync.Mutex
+	// notes delivers OnState and OnAlarm; nil when neither is set.
+	notes    *guard.Queue[func()]
 	outputs  map[subKey]*ioData
 	inputs   map[subKey]*ioData
 	iocs     map[subKey]uint8
@@ -238,12 +245,8 @@ type Device struct {
 	stop    chan struct{}
 	stopped chan struct{}
 	once    sync.Once
-	// abandon is closed when Close stops waiting for the device's
-	// callbacks (Config.CloseTimeout); met is the controller's Metrics
-	// for the device's goroutines, which abandon ends as well.
-	abandon     chan struct{}
-	abandonOnce sync.Once
-	met         profinet.Metrics
+	// met is the controller's Metrics.
+	met profinet.Metrics
 }
 
 type subKey struct {
@@ -396,12 +399,12 @@ func (c *Controller) AddDevice(cfg DeviceConfig) (*Device, error) {
 		iocs:      map[subKey]uint8{},
 		stop:      make(chan struct{}),
 		stopped:   make(chan struct{}),
-		abandon:   make(chan struct{}),
 		helloWake: make(chan struct{}, 1),
-		met:       profinet.NopMetrics{},
+		met:       c.met,
 	}
-	if c.cfg.Metrics != nil {
-		d.met = guard.Metrics(c.cfg.Metrics, c.log, "controller", c.exec, d.abandon)
+	if cfg.OnState != nil || cfg.OnAlarm != nil {
+		name := cfg.StationName
+		d.notes = guard.NewFuncQueue(0, func(err error) { c.log.Warnf("controller: %s: notification: %v", name, err) })
 	}
 	cfg.Model.Each(func(p model.PluggedSubmodule) {
 		k := subKey{p.Slot, p.Submodule.Subslot}
@@ -512,17 +515,35 @@ func (d *Device) setState(to State, err error) {
 	if err != nil {
 		d.lastErr = err
 	}
+	d.seq++
+	seq := d.seq
 	d.mu.Unlock()
 	d.c.log.Debugf("controller: %s: %s → %s", d.cfg.StationName, from, to)
-	// OnState runs before WaitState returns, so that a caller of WaitState
-	// sees every callback of the transitions it waited for.
 	d.met.OnStateChange(d.cfg.StationName, from.String(), to.String(), err)
+	// OnState runs before WaitState returns, so that a caller of WaitState
+	// sees every callback of the transitions it waited for. It runs on
+	// the notification goroutine: the lifecycle does not wait for it.
 	if f := d.cfg.OnState; f != nil {
-		if gerr := d.c.exec.Call(d.abandon, func() { f(from, to, err) }); gerr != nil && !abandoned(gerr) {
-			d.c.log.Warnf("controller: %s: OnState: %v", d.cfg.StationName, gerr)
+		if d.notes.Post(func() {
+			defer d.notify(seq, to)
+			f(from, to, err)
+		}) {
+			return
 		}
 	}
+	d.notify(seq, to)
+}
+
+// notify records that the callback of transition seq (to to) has run or
+// was dropped, and wakes the callers of WaitState; an older transition
+// changes nothing.
+func (d *Device) notify(seq uint64, to State) {
 	d.mu.Lock()
+	if seq <= d.notifiedSeq {
+		d.mu.Unlock()
+		return
+	}
+	d.notifiedSeq = seq
 	d.notified = to
 	ws := d.waiters
 	d.waiters = nil
@@ -580,6 +601,7 @@ func (d *Device) Stats() DeviceStats {
 	s.Aborts = d.aborts.Load()
 	s.Hellos = d.hellos.Load()
 	s.Alarms = d.alarmsRx.Load()
+	s.Notifications = d.notes.Stats()
 	if a != nil {
 		s.Provider = a.provider.Stats()
 		s.Consumer = a.consumer.Stats()
@@ -699,23 +721,24 @@ func (d *Device) lost(a *arState, err error) error {
 // once and from multiple goroutines; every call returns when the
 // lifecycle has stopped.
 //
-// Close waits for application code at most Config.CloseTimeout: an
-// OnState, OnAlarm or Metrics call the device's goroutines still wait for
-// may finish within it. Then the device stops waiting for them: they are
-// abandoned (Controller.Callbacks counts them until they return) and the
-// device makes no further call to them; the lifecycle stops and Close
-// returns. So Close may be called from OnState or OnAlarm, or from a
-// goroutine they started.
+// Close waits for application code at most Config.CloseTimeout: the
+// OnState and OnAlarm calls still queued may run within it. Then the
+// device stops waiting for them: the call in progress is abandoned and
+// the rest dropped (Stats().Notifications counts them), and the device
+// makes no further call to them; the lifecycle stops and Close returns.
+// So Close may be called from OnState or OnAlarm, or from a goroutine
+// they started.
 func (d *Device) Close() error {
 	d.once.Do(func() { close(d.stop) })
+	end := time.Now().Add(d.c.cfg.CloseTimeout)
 	t := time.NewTimer(d.c.cfg.CloseTimeout)
 	select {
 	case <-d.stopped:
 	case <-t.C:
 	}
 	t.Stop()
-	d.abandonOnce.Do(func() { close(d.abandon) })
 	<-d.stopped
+	d.notes.Close(time.Until(end))
 	d.c.mu.Lock()
 	if d.c.devices[d.cfg.StationName] == d {
 		delete(d.c.devices, d.cfg.StationName)
@@ -1151,11 +1174,12 @@ func (d *Device) alarmData(a *arState, high bool, b []byte) {
 	}
 	d.alarmsRx.Add(1)
 	d.met.OnAlarm(d.cfg.StationName, n.Type.String(), high)
+	// The application learns of the alarm on the notification goroutine,
+	// after the acknowledgement is sent: the alarm goroutine never waits
+	// for it.
 	if f := d.cfg.OnAlarm; f != nil {
 		ev := AlarmEvent{Device: d.cfg.StationName, Notification: n, Received: time.Now()}
-		if gerr := d.c.exec.Call(d.abandon, func() { f(ev) }); gerr != nil && !abandoned(gerr) {
-			d.c.log.Warnf("controller: %s: OnAlarm: %v", d.cfg.StationName, gerr)
-		}
+		defer d.notes.Post(func() { f(ev) })
 	}
 	ack := pnio.AckFor(&n, pnio.Status{})
 	ep := a.alarmLow
@@ -1254,7 +1278,7 @@ func (d *Device) startCyclic(a *arState, mac ethernet.MAC) {
 		Watchdog:     time.Duration(cfg.DataHoldFactor) * cycle,
 		StartupGrace: cfg.ActivityTimeout,
 	})
-	a.consumer.OnUpdate(func(c []byte, s rt.DataStatus) { d.storeInputs(a, c, s) })
+	hook.RTInline(a.consumer, func(c []byte, s rt.DataStatus) { d.storeInputs(a, c, s) })
 	d.c.disp.Add(a.consumer)
 	ctx := d.c.ctx
 	a.provTask = d.c.sched.Add(cycle, func(time.Time) { a.provider.Tick(ctx) })

@@ -77,6 +77,11 @@ type Endpoint struct {
 	// peer may or may not have accepted it, so the sequence numbers of the
 	// two sides are not known to agree and no DATA PDU is sent again.
 
+	// errSt is the status of the last ERR PDU not yet reported to OnErr
+	// (guarded by mu); errSig tells the endpoint's goroutine.
+
+	// ran is closed when the endpoint's goroutine has stopped.
+
 	// life ends at Close; it bounds the retransmissions of a Transfer.
 
 }
@@ -90,7 +95,7 @@ Endpoint is the alarm sender and receiver of one priority of one AR: window size
 func (e *Endpoint) Close()
 ```
 
-Close stops the endpoint and unregisters it. It is safe to call more than once and from multiple goroutines.
+Close stops the endpoint and unregisters it. It is safe to call more than once and from multiple goroutines. It waits at most one second for an OnData or OnErr call in progress; past it, the call is abandoned (EndpointStats.Abandoned), so Close may be called from one.
 
 #### func (Endpoint) LocalRef
 
@@ -156,15 +161,16 @@ type EndpointConfig struct {
 	// on the endpoint's own goroutine (it may call Send). The slice is a
 	// copy. DATA PDUs that arrive while it runs wait in a queue of 32;
 	// when that is full they are left to the peer's retransmission
-	// (EndpointStats.Busy). It must not call the endpoint's Close,
-	// which waits for that goroutine. A run-time failure in it is not
-	// recovered.
+	// (EndpointStats.Busy). One that panics or ends its goroutine
+	// (runtime.Goexit) is counted (EndpointStats.Failed) and the
+	// endpoint goes on with the next PDU.
 	OnData func(varPart []byte)
 	// OnErr is called when the peer sends an ERR PDU (an abort), on the
-	// manager's receiving goroutine: it must not block, and it must not
-	// call Manager.Close or the Close of an endpoint, which wait for a
-	// goroutine it may hold up. To end the AR, hand the work to another
-	// goroutine. A run-time failure in it is not recovered.
+	// endpoint's own goroutine as OnData is: the manager's receiving
+	// goroutine, which routes the PDUs of every endpoint, never waits
+	// for it. ERR PDUs that arrive while it runs are reported by one
+	// more call, with the status of the last. One that panics or ends
+	// its goroutine is counted as OnData is.
 	OnErr func(status pnio.Status)
 }
 ```
@@ -179,6 +185,9 @@ type EndpointStats struct {
 	// Busy counts DATA PDUs left unacknowledged because the application
 	// had not taken the previous ones yet; the peer retransmits them.
 	Busy uint64
+	// Failed counts the OnData and OnErr calls that panicked or ended
+	// their goroutine; Abandoned the call Close stopped waiting for.
+	Failed, Abandoned uint64
 }
 ```
 

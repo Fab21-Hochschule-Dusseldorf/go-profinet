@@ -140,6 +140,7 @@ func TestTransactionRefusesOtherSets(t *testing.T) {
 	if s := e.r.Stats(); s.Refused != 3 || s.Ignored != 0 {
 		t.Fatalf("stats %+v", s)
 	}
+	<-e.r.audits.Drained()
 	mu.Lock()
 	defer mu.Unlock()
 	refused := 0

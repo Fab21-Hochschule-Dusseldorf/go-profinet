@@ -156,7 +156,9 @@ Call is one remote procedure call.
 
 ```go
 type Client struct {
-	// contains filtered or unexported fields
+
+	// lane delivers the log entries when the client owns it.
+
 }
 ```
 
@@ -436,6 +438,9 @@ Response is the result of a call.
 
 ```go
 type Server struct {
+
+	// lane delivers the log entries when the server owns it; nil
+	// otherwise.
 
 	// the last value of serverActivity.touched
 

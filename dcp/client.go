@@ -59,9 +59,11 @@ type ClientOptions struct {
 // Client is a DCP requester on one port. It is safe for concurrent use;
 // every request has its own transaction ID.
 type Client struct {
-	mux   *l2.Mux
-	sub   *l2.Subscription
-	opts  ClientOptions
+	mux  *l2.Mux
+	sub  *l2.Subscription
+	opts ClientOptions
+	// lane delivers the log entries when the client owns it.
+	lane  *logx.Lane
 	log   profinet.Logger
 	allow *setAllow
 
@@ -93,12 +95,10 @@ func NewClient(mux *l2.Mux, opts ClientOptions) (*Client, error) {
 	} else if opts.Retries < 0 {
 		opts.Retries = 0
 	}
-	log := opts.Logger
-	if log == nil {
-		log = profinet.NopLogger()
-	}
-	sub, err := mux.Subscribe(l2.MatchFrameIDs(FrameIDHello, FrameIDIdentifyResponse), 256)
+	lane, log := logx.Owned(opts.Logger)
+	sub, err := mux.SubscribeSelector(l2.Selector{FrameIDs: []l2.FrameIDRange{{First: FrameIDHello, Last: FrameIDIdentifyResponse}}}, 256)
 	if err != nil {
+		logx.CloseOwned(lane, 0)
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -107,6 +107,7 @@ func NewClient(mux *l2.Mux, opts ClientOptions) (*Client, error) {
 		sub:     sub,
 		opts:    opts,
 		log:     log,
+		lane:    lane,
 		allow:   newSetAllow(opts.Allowed),
 		pending: make(map[uint32]chan response),
 		cancel:  cancel,
@@ -127,6 +128,7 @@ func (c *Client) Close() error {
 		c.cancel()
 		c.sub.Close()
 		<-c.done
+		logx.CloseOwned(c.lane, closeTimeout)
 	})
 	return nil
 }

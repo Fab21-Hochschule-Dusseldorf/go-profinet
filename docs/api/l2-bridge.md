@@ -46,7 +46,10 @@ LinkLocal reports whether frames to dst stay on the port they arrive on: the IEE
 
 ```go
 type Bridge struct {
-	// contains filtered or unexported fields
+
+	// lane delivers the log entries when the bridge owns it; closeLog
+	// closes it once.
+
 }
 ```
 

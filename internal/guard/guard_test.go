@@ -39,20 +39,23 @@ func (m failingMetrics) OnRecord(string, string, uint16, time.Duration, error) {
 func (m failingMetrics) OnAlarm(string, string, bool)                          { m.fail() }
 func (m failingMetrics) OnRetry(string, int, time.Duration, error)             { m.fail() }
 
-// TestMetrics: every method of a guarded Metrics that panics or ends its
-// goroutine returns to its caller, and the failure is logged.
-func TestMetrics(t *testing.T) {
+// TestObserveMetricsFailures: every method of an observed Metrics that
+// panics or ends its goroutine returns to its caller at once and is
+// counted as failed.
+func TestObserveMetricsFailures(t *testing.T) {
 	for _, fail := range []func(){func() { panic("metrics") }, runtime.Goexit} {
 		log := &countLogger{}
-		m := Metrics(failingMetrics{fail}, log, "test", NewExec(), nil)
+		q := NewFuncQueue(0, func(error) { log.Warnf("") })
+		m := ObserveMetrics(failingMetrics{fail}, q)
 		m.OnStateChange("s", "a", "b", nil)
 		m.OnConnect("s", 0, nil)
 		m.OnAbort("s", nil)
 		m.OnRecord("s", "read", 1, 0, nil)
 		m.OnAlarm("s", "Process", false)
 		m.OnRetry("s", 1, 0, nil)
-		if log.warns.Load() != 6 {
-			t.Fatalf("%d warnings", log.warns.Load())
+		q.Close(time.Minute)
+		if log.warns.Load() != 6 || q.Stats().Failed != 6 {
+			t.Fatalf("%d warnings, %+v", log.warns.Load(), q.Stats())
 		}
 	}
 }

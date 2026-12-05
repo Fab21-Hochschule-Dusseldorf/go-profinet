@@ -4,10 +4,12 @@ package device
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/dcp"
@@ -36,7 +38,11 @@ const DefaultStoreKey = "device"
 //
 // A device saves before it applies: when the store fails, the DCP Set is
 // refused with "resource error" and the I&M write with "application write
-// error", and nothing changes. Values a controller writes at every start
+// error", and nothing changes. One change is saved at a time, outside the
+// device's locks and bounded by Config.StoreTimeout; a change that comes
+// meanwhile is refused at once ("resource error", "resource busy"). A
+// failed save leaves the store uncertain until the device has read it
+// back (StoreStats). Values a controller writes at every start
 // (port, interface and MRP adjustments, user records) are not kept.
 //
 // At start a stored value takes the place of its Config value (Config is
@@ -168,6 +174,31 @@ func (d *Device) loadState() {
 	}
 }
 
+// errStoreBusy refuses a change while another is being saved, or while
+// a save whose outcome is unknown still runs.
+var errStoreBusy = errors.New("device: store busy")
+
+// defaultStoreTimeout bounds each call of Config.Store (StoreTimeout).
+const defaultStoreTimeout = 5 * time.Second
+
+// StoreStats are the counters of a device's Config.Store.
+type StoreStats struct {
+	// Saved counts the saves that succeeded, Failed those that failed,
+	// timed out, panicked or ended their goroutine.
+	Saved, Failed uint64
+	// Busy counts the changes refused at once because another change was
+	// being saved, or a save whose outcome is unknown still ran.
+	Busy uint64
+	// Reconciled counts the times the device read the store back after
+	// a failed save and brought it to the state it runs with.
+	Reconciled uint64
+	// Uncertain is set while the outcome of a failed save is unknown:
+	// the store may hold the refused change. The next change first reads
+	// the store back, once no save runs any more, and restores the state
+	// the device runs with; until that succeeds, changes are refused.
+	Uncertain bool
+}
+
 // persist applies change to a copy of the stored state and saves it; the
 // stored state changes only when the save succeeded. Without a store it
 // does nothing. It must not be called with d.mu held.
@@ -175,64 +206,191 @@ func (d *Device) persist(change func(p *persisted)) error {
 	if d.cfg.Store == nil {
 		return nil
 	}
-	d.storeMu.Lock()
-	defer d.storeMu.Unlock()
-	return d.saveLocked(change)
+	return d.persistApply(change, nil)
 }
 
-// saveLocked is persist with storeMu held.
-func (d *Device) saveLocked(change func(p *persisted)) error {
+// persistApply saves the stored state with change applied and, once the
+// save succeeded, runs apply (nil: nothing), which makes the change take
+// effect in memory. change and apply run under storeMu, so that the
+// changes that compute from what the device runs with are serialized;
+// the save runs without it. One change is saved at a time: another that
+// comes meanwhile fails at once with errStoreBusy (staging reservation).
+// The save is bounded by StoreTimeout; a save that fails, times out,
+// panics or ends its goroutine leaves the store uncertain (it may hold
+// the change), and the device then refuses changes until it has read
+// the store back, once no save runs any more, and restored the state it
+// runs with (reconcile). The device publishes only what was saved.
+// Without a store, change and apply run as they would with one.
+func (d *Device) persistApply(change func(p *persisted), apply func()) error {
+	d.storeMu.Lock()
+	if d.cfg.Store == nil {
+		defer d.storeMu.Unlock()
+		var p persisted
+		change(&p)
+		if apply != nil {
+			apply()
+		}
+		return nil
+	}
+	if err := d.reserveLocked(); err != nil {
+		d.storeMu.Unlock()
+		return err
+	}
 	p := d.stored
 	p.Version = persistVersion
 	p.DHCP = cloneDHCP(p.DHCP)
 	change(&p)
 	b, err := json.Marshal(p)
-	if err != nil {
+	if err != nil || bytes.Equal(b, d.savedRaw) {
+		// An unchanged state is not saved again: a repeated request (a
+		// DCP Set retransmitted) keeps the previous version a store
+		// holds for recovery.
+		if err == nil && apply != nil {
+			apply()
+		}
+		d.storeSaving = false
+		d.storeMu.Unlock()
 		return err
 	}
-	// An unchanged state is not saved again: a repeated request (a DCP
-	// Set retransmitted) keeps the previous version a store holds for
-	// recovery.
-	if bytes.Equal(b, d.savedRaw) {
-		return nil
-	}
-	// The store runs as a callback: one that panics or ends its goroutine
-	// fails the save, and Close stops waiting for one that blocks.
-	err, gerr := guard.Do(d.exec, nil, func() error { return d.cfg.Store.Save(d.ctx, d.storeKey, b) })
-	if gerr != nil {
-		err = gerr
-	}
+	d.storeMu.Unlock()
+	err = d.storeCall(func(ctx context.Context) error { return d.cfg.Store.Save(ctx, d.storeKey, b) })
+	d.storeMu.Lock()
+	defer d.storeMu.Unlock()
+	d.storeSaving = false
 	if err != nil {
+		d.storeStats.Failed++
+		d.storeFenced = true
 		d.log.Warnf("device: save state %q: %v", d.storeKey, err)
 		return fmt.Errorf("device: save state: %w", err)
 	}
+	d.storeStats.Saved++
 	d.stored = p
 	d.savedRaw = b
+	if apply != nil {
+		apply()
+	}
 	return nil
 }
 
-// writeIM changes the I&M records, saving them first: a failed save is
-// an application write error and changes nothing.
-func (d *Device) writeIM(set func(m *IMData)) error {
-	if d.cfg.Store == nil {
-		d.mu.Lock()
-		set(&d.im)
-		d.mu.Unlock()
+// reserveLocked takes the store for one change, reconciling it first
+// when a failed save left it uncertain. Called with storeMu held, which
+// it releases while it reconciles.
+func (d *Device) reserveLocked() error {
+	if d.storeSaving || d.storeFenced && d.storeRunning > 0 {
+		d.storeStats.Busy++
+		return errStoreBusy
+	}
+	d.storeSaving = true
+	if !d.storeFenced {
 		return nil
 	}
+	d.storeMu.Unlock()
+	err := d.reconcile()
 	d.storeMu.Lock()
-	defer d.storeMu.Unlock()
-	d.mu.Lock()
-	im := d.im
-	d.mu.Unlock()
-	set(&im)
-	if err := d.saveLocked(func(p *persisted) { p.IM = toStoredIM(im) }); err != nil {
+	if err != nil {
+		d.storeSaving = false
+		d.log.Warnf("device: reconcile stored state %q: %v", d.storeKey, err)
+		return fmt.Errorf("device: reconcile stored state: %w", err)
+	}
+	d.storeFenced = false
+	d.storeStats.Reconciled++
+	return nil
+}
+
+// reconcile reads the store back after a failed save and, when it does
+// not hold the state the device runs with (savedRaw; nothing when the
+// device never saved or loaded one), restores that state. The caller
+// holds the reservation; no save runs.
+func (d *Device) reconcile() error {
+	d.storeMu.Lock()
+	want := d.savedRaw
+	d.storeMu.Unlock()
+	var got []byte
+	err := d.storeCall(func(ctx context.Context) error {
+		var err error
+		got, err = d.cfg.Store.Load(ctx, d.storeKey)
+		return err
+	})
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		if want == nil {
+			return nil
+		}
+	case err != nil:
+		return err
+	case bytes.Equal(got, want):
+		return nil
+	}
+	if want == nil {
+		return d.storeCall(func(ctx context.Context) error { return d.cfg.Store.Delete(ctx, d.storeKey) })
+	}
+	return d.storeCall(func(ctx context.Context) error { return d.cfg.Store.Save(ctx, d.storeKey, want) })
+}
+
+// storeCall runs one call of the store as a callback, bounded by
+// StoreTimeout and by Close: one that panics or ends its goroutine
+// fails, and the device stops waiting for one that blocks (it is
+// abandoned, counted in storeRunning until it returns).
+func (d *Device) storeCall(f func(ctx context.Context) error) error {
+	ctx, cancel := context.WithTimeout(d.ctx, d.cfg.StoreTimeout)
+	defer cancel()
+	d.storeMu.Lock()
+	d.storeRunning++
+	d.storeMu.Unlock()
+	started := false
+	err, gerr := guard.Do(d.exec, ctx.Done(), func() error {
+		started = true
+		defer func() {
+			d.storeMu.Lock()
+			d.storeRunning--
+			d.storeMu.Unlock()
+		}()
+		return f(ctx)
+	})
+	if errors.Is(gerr, guard.ErrStopped) && !started {
+		d.storeMu.Lock()
+		d.storeRunning--
+		d.storeMu.Unlock()
+	}
+	if gerr != nil {
+		return gerr
+	}
+	return err
+}
+
+// writeIM changes the I&M records, saving them first: a failed save is
+// an application write error and changes nothing; a write that comes
+// while another change is being saved is refused with "resource busy".
+func (d *Device) writeIM(set func(m *IMData)) error {
+	var im IMData
+	err := d.persistApply(func(p *persisted) {
+		d.mu.Lock()
+		im = d.im
+		d.mu.Unlock()
+		set(&im)
+		if d.cfg.Store != nil {
+			p.IM = toStoredIM(im)
+		}
+	}, func() {
+		d.mu.Lock()
+		d.im = im
+		d.mu.Unlock()
+	})
+	return storeRWErr(err)
+}
+
+// storeRWErr is the record error of a failed save: "resource busy" for a
+// change refused because another is being saved, "application write
+// error" otherwise.
+func storeRWErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errStoreBusy):
+		return rwErr(pnio.RWResourceBusy)
+	default:
 		return rwErr(pnio.RWWriteError)
 	}
-	d.mu.Lock()
-	d.im = im
-	d.mu.Unlock()
-	return nil
 }
 
 // StoreError returns why the stored state could not be used at start, or

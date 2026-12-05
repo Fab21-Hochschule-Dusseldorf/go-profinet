@@ -193,8 +193,10 @@ func TestDispatch(t *testing.T) {
 	if f := recv(t, pn); f.Payload[2] != 2 {
 		t.Fatalf("pn got % x", f.Payload)
 	}
+	// The subscription with a Matcher takes every frame; its Recv skipped
+	// the ARP frame.
 	st := s.mux.Stats()
-	if st != (MuxStats{Received: 4, Malformed: 1, Unclaimed: 1}) {
+	if st != (MuxStats{Received: 4, Malformed: 1}) {
 		t.Fatalf("stats %+v", st)
 	}
 	if err := s.mux.Send(context.Background(), (&ethernet.Frame{Dst: mac(1), Src: mac(2), EtherType: etTest}).Encode()); err != nil {

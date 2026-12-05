@@ -40,8 +40,9 @@ type RecordRequest struct {
 // its 8 workers serve requests that run application code, one of them
 // per source address; further ones are refused at once with "resource
 // busy" or CMRPC "out of memory", see Stats.Busy); PrmEnd on a
-// goroutine of its own; StateChanged on the goroutine that reports the
-// transitions of the AR; AlarmAck on the alarm goroutine of the AR;
+// goroutine of its own; StateChanged on the device's observation
+// goroutine, which no device goroutine waits for; AlarmAck on the alarm
+// goroutine of the AR;
 // Signal, ResetToFactory, NameChanged and IPChanged on the goroutine of
 // the DCP responder. A method may call the methods of the Device that
 // read or set its data (SetInput, Output, ARs, ...), AbortAR, which only
@@ -90,10 +91,13 @@ type Handler interface {
 	// activity timeout of the AR).
 	PrmEnd(ctx context.Context, ar ARInfo) error
 
-	// StateChanged reports every state transition of an AR, one at a time
-	// and in the order the AR went through them. It may be called from a
-	// different goroutine than the one that caused the transition, and
-	// after that goroutine went on.
+	// StateChanged reports the state transitions of the ARs, one at a time
+	// and in the order the ARs went through them, on the device's
+	// observation goroutine after the goroutine that caused the transition
+	// went on. It shares a bounded queue with Metrics and Config.Events:
+	// a transition that does not fit is dropped and counted in
+	// Stats().Callbacks.Observations, so a gap is visible there; one that
+	// panics or ends its goroutine is counted as failed.
 	StateChanged(ar ARInfo, from, to ARState)
 
 	// AlarmAck reports the acknowledgement of an alarm by the controller.

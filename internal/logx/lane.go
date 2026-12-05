@@ -5,11 +5,11 @@ package logx
 import (
 	"context"
 	"fmt"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/otfabric/go-profinet"
+	"github.com/otfabric/go-profinet/internal/guard"
 )
 
 // LaneSize is the number of entries a Lane holds before it drops.
@@ -19,17 +19,16 @@ const LaneSize = 256
 // own, in their order. Logging through it never waits: an entry that
 // does not fit in the lane's LaneSize entries is dropped and counted, and
 // the count is logged as "log: N entries dropped" before the next entry
-// delivered. A device and a controller log through a Lane, so that no
-// goroutine of theirs waits for the application's Logger.
+// delivered. A Logger call that panics or ends its goroutine is counted
+// as failed and the lane goes on. A device and a controller log through a
+// Lane, and so does every other component that is given a Logger, so
+// that no goroutine of theirs waits for the application's Logger. Stats
+// reports the counts without the Logger.
 type Lane struct {
-	mu      sync.Mutex
-	closed  bool
-	q       chan laneEntry
-	abandon chan struct{}
-	// abandonOnce closes abandon.
-	abandonOnce sync.Once
-	done        chan struct{}
-	dropped     atomic.Uint64
+	q *guard.Queue[laneEntry]
+	// reported is the drop count last reported to a Logger; only the
+	// lane's goroutine uses it.
+	reported uint64
 }
 
 // laneEntry is one entry: a printf line, a request entry (ctx set) or a
@@ -46,30 +45,21 @@ type laneEntry struct {
 
 // NewLane starts a Lane.
 func NewLane() *Lane {
-	l := &Lane{q: make(chan laneEntry, LaneSize), abandon: make(chan struct{}), done: make(chan struct{})}
-	go l.run()
+	l := &Lane{}
+	l.q = guard.NewQueue(LaneSize, l.deliver)
 	return l
 }
 
-func (l *Lane) run() {
-	defer close(l.done)
-	var reported uint64
-	for e := range l.q {
-		select {
-		case <-l.abandon:
-			l.dropped.Add(1)
-			continue
-		default:
-		}
-		// The entries dropped since the last report are reported to the
-		// Logger before the next entry.
-		if n := l.dropped.Load(); n != reported {
-			e.to.Warnf("log: %d entries dropped", n-reported)
-			reported = n
-		}
-		e.deliver()
-		e.lv.refresh()
+func (l *Lane) deliver(e laneEntry) {
+	// The entries dropped since the last report are reported to the
+	// Logger before the next entry.
+	if n := l.q.Stats().Dropped; n != l.reported {
+		d := n - l.reported
+		l.reported = n
+		e.to.Warnf("log: %d entries dropped", d)
 	}
+	e.deliver()
+	e.lv.refresh()
 }
 
 // debugEnabler is implemented by a Logger that can tell whether it takes
@@ -134,50 +124,52 @@ func (e *laneEntry) deliver() {
 	}
 }
 
-func (l *Lane) put(e laneEntry) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
-		l.dropped.Add(1)
-		return
-	}
-	select {
-	case l.q <- e:
-	default:
-		l.dropped.Add(1)
-	}
-}
+func (l *Lane) put(e laneEntry) { l.q.Post(e) }
 
 // Dropped returns the number of entries dropped: those that did not fit,
-// those logged after Close and those Close abandoned.
-func (l *Lane) Dropped() uint64 { return l.dropped.Load() }
+// those logged after Close and those still queued when Close stopped
+// waiting.
+func (l *Lane) Dropped() uint64 { return l.q.Stats().Dropped }
+
+// Stats returns the counts of the lane.
+func (l *Lane) Stats() profinet.ObservationStats { return l.q.Stats() }
 
 // Close delivers the entries queued and stops the lane, waiting at most
 // bound. Past it, the entries not yet delivered are dropped and counted,
-// and the Logger call in progress, if any, is abandoned: it ends on the
-// lane's goroutine. Entries logged after Close are dropped and counted.
-// Close reports whether the lane stopped within the bound. It is safe to
-// call more than once.
-func (l *Lane) Close(bound time.Duration) bool {
-	l.mu.Lock()
-	if !l.closed {
-		l.closed = true
-		close(l.q)
+// and the Logger call in progress, if any, is abandoned and counted: it
+// ends on the lane's goroutine. Entries logged after Close are dropped
+// and counted. Close reports whether the lane stopped within the bound.
+// It is safe to call more than once.
+func (l *Lane) Close(bound time.Duration) bool { return l.q.Close(bound) }
+
+// Owned returns a Lane and the Logger to log through it for a component
+// given the Logger to: none (nil Lane, NopLogger) when to is nil, to
+// itself when it is a Logger of a lane already (the lane's owner closes
+// it), and a new Lane otherwise, which the component closes.
+func Owned(to profinet.Logger) (*Lane, profinet.Logger) {
+	switch to.(type) {
+	case nil:
+		return nil, profinet.NopLogger()
+	case laneLogger, laneFieldLogger:
+		return nil, to
 	}
-	l.mu.Unlock()
-	t := time.NewTimer(bound)
-	defer t.Stop()
-	select {
-	case <-l.done:
-	case <-t.C:
+	l := NewLane()
+	return l, l.Logger(to)
+}
+
+// CloseOwned closes a Lane Owned returned, if any, waiting at most bound.
+func CloseOwned(l *Lane, bound time.Duration) {
+	if l != nil {
+		l.Close(bound)
 	}
-	select {
-	case <-l.done:
-		return true
-	default:
+}
+
+// StatsOf returns the counts of a Lane Owned returned; zero for none.
+func StatsOf(l *Lane) profinet.ObservationStats {
+	if l == nil {
+		return profinet.ObservationStats{}
 	}
-	l.abandonOnce.Do(func() { close(l.abandon) })
-	return false
+	return l.Stats()
 }
 
 // Logger returns a Logger that logs to to through the lane. It

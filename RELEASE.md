@@ -26,6 +26,188 @@ section ending with a `---` line and no `---` line inside a section.
 
 ---
 
+## v0.30.0
+
+**Date:** 2026-12-05
+**Previous release:** v0.29.1
+
+## Summary
+
+Application callbacks off the protocol goroutines, for policy 1.10
+(CONC-R01, CONC-R02). Observations (`Metrics`, `Events`,
+`Handler.StateChanged`, `dcp.Policy.Audit`, the Loggers) and notifications
+(controller `OnState` and `OnAlarm`, `lldp` and `mrp` `OnChange`,
+`rt.Consumer.OnUpdate`, `alarm` `OnData` and `OnErr`) are delivered on
+goroutines of their own through bounded queues, dropped and counted when
+full, recovered and counted when they panic. A DCP Set runs on the
+responder's Set goroutine, the device saves its state outside its locks
+with a bound, a modeled record write that returns after its AR ended is
+not stored, and an `l2.Matcher` runs in its subscription's `Recv`. The Go
+API is compatible (additions only); behaviours change (Breaking, below;
+[docs/upgrading.md](docs/upgrading.md)).
+
+Security advisories closed by this release: GHSA-vf77-gf4j-r3mq,
+GHSA-q9g6-pq8p-3gxj, GHSA-jvr3-5vf5-57p5, GHSA-pr38-2j54-f5v6,
+GHSA-wh99-6cmr-x383 and GHSA-rwx4-pp2h-w4vh.
+
+Policy 1.8 review of go-profinet: this release **closes PN-4, PN-5, PN-7,
+PN-8, PN-11 and PN-12**, and what stayed open of **PN-9** (components used
+on their own). For **PN-10** it moves `l2.Matcher`, `lldp` and `mrp`
+`OnChange`, the `alarm` callbacks and `rt.Consumer.OnUpdate` off the
+shared goroutines, and runs `rt.Provider` `Fill` and `Send` without the
+provider's lock.
+
+## Changes
+
+### Added
+
+- **`profinet.ObservationStats`** (`Delivered`, `Dropped`, `Failed`,
+  `Abandoned`) and **`CallbackStats.Observations`** and **`.Log`**: the
+  observations and log entries a device, a controller and a DCP responder
+  deliver.
+- **`device.Config.StoreTimeout`** (default 5 s), **`device.StoreStats`**
+  and **`device.Stats.Store`**: the bound of each call of `Config.Store`,
+  and its saves (saved, failed, refused as busy, reconciled, uncertain).
+- **`controller.DeviceStats.Notifications`**: the `OnState` and `OnAlarm`
+  calls of a device.
+- **`l2.Selector`**, **`l2.FrameIDRange`**, **`l2.Mux.SubscribeSelector`**:
+  a subscription selected by EtherType and FrameID range on the
+  demultiplexer; **`l2.Subscription.MatcherFailed`**.
+- **`lldp.Agent.Notifications`**, **`mrp.Entity.Notifications`**,
+  **`alarm.EndpointStats.Failed`** and **`.Abandoned`**,
+  **`rt.ConsumerStats.Overrun`** and **`.Failed`**.
+
+### Fixed
+
+- **device, dcp**: the application code of a DCP Set (`Policy.Authorize`
+  and `Audit`, the station's `Signal`, `NameChanged`, `IPChanged`,
+  `ResetToFactory`, `ApplyIP`, `SetDHCP` and the store) ran on the
+  responder's only goroutine, so Identify and Get went unanswered for
+  everyone while it ran. A Set now runs on the responder's Set goroutine;
+  another requester's Set that arrives meanwhile is refused at once with
+  "resource error", and `Audit` is delivered on the responder's
+  observation goroutine.
+- **device**: `Config.Store` was called under the device's store lock with
+  no deadline, from the DCP goroutine and the RPC workers. The device now
+  saves one change at a time outside its locks, bounded by `StoreTimeout`;
+  a change that comes meanwhile is refused ("resource error", "resource
+  busy"). A failed save leaves the store uncertain: the device reads it
+  back once no call of the store runs, restores the state it runs with,
+  and only then accepts a change; it applies only what was saved.
+- **device**: `Metrics` (`OnAlarm`, `OnRecord`, `OnConnect`,
+  `OnStateChange`, `OnAbort`), `Config.Events` and `Handler.StateChanged`
+  ran on the goroutine that observed the event, an RPC worker holding its
+  request's reservation and the alarm sender (with its priority's lock
+  held, before the alarm was sent) among them: an observer that blocked
+  withheld the answer or the alarm. They now run on the device's
+  observation goroutine.
+- **device**: a modeled `WriteRecord` whose Handler returned after its
+  AR's abort was admitted was stored, and read by the next AR. The device
+  now checks, in one step with the store, that the request and the AR
+  still hold and own the submodule; otherwise the write is answered
+  "state conflict" and changes nothing.
+- **controller**: `OnAlarm` and `Metrics.OnAlarm` ran before the
+  controller acknowledged the alarm, and `OnState`, `Metrics` and the
+  lifecycle's `Allowlist.Refused` reports ran on the device's lifecycle
+  goroutine: a callback that blocked withheld the AlarmAck or stopped the
+  reconnect. The alarm is now acknowledged first; the callbacks run on the
+  device's notification goroutine and the controller's observation
+  goroutine.
+- **rpc, dcp, lldp, mrp, snmp, l2/bridge**: used on their own, they called
+  their Logger on their read loop. They now deliver it on a goroutine of
+  their own through a bounded queue, as a device and a controller do.
+- **internal log queue**: a Logger that panicked ended the process, and
+  one that called `runtime.Goexit` stopped the delivery; `Close` did not
+  count a Logger call it stopped waiting for. Both are now counted and the
+  next entry is delivered.
+- **l2**: a `Matcher` ran on the demultiplexer, so one that blocked held
+  every subscription of the port, and one that panicked ended the process.
+  It now runs in its subscription's `Recv`; the library's own subscribers
+  use selectors.
+- **alarm**: `OnErr` ran on the manager's receiving goroutine, which
+  routes the PDUs of every endpoint; `OnData` and `OnErr` panics were not
+  recovered. `OnErr` now runs on the endpoint's goroutine; panics are
+  counted and the endpoint goes on.
+- **rt**: `Consumer.OnUpdate` ran on the dispatcher, which serves every
+  consumer, and a panic ended the process. It now runs on a goroutine of
+  the consumer with the newest update. `Provider.Tick` ran `Fill` and
+  `Send` under the provider's lock, so `Update` and `Stats` waited for
+  them; they now run without it.
+- **lldp, mrp**: `OnChange` ran on the agent's receiver and in the ring
+  state machine; one that blocked stopped them, one that panicked ended
+  the process. It now runs on a notification goroutine; changes made while
+  it runs are coalesced.
+
+### Breaking
+
+None in the API (gorelease: compatible, minor; suggested v0.30.0).
+Behaviour ([docs/upgrading.md](docs/upgrading.md)):
+
+- Observations and the controller's `OnState` and `OnAlarm` run after the
+  event they report, on goroutines of their own, and are dropped (and
+  counted) when their queue is full. `OnAlarm` runs after the AlarmAck.
+- A DCP Set that arrives while another requester's Set runs is refused
+  with "resource error"; a change of the stored state that comes while
+  another is saved is refused as busy.
+- A modeled record write that ends after its AR is answered "state
+  conflict".
+- `l2`: a `Matcher` runs in `Recv`, and `Mux.Stats().Unclaimed` no longer
+  counts the frames a Matcher subscription skips.
+- `rt.Consumer.OnUpdate` gets the newest update (older ones are counted as
+  overrun); an `rt.Provider.Update` made while `Fill` runs is replaced by
+  what `Fill` writes.
+- `lldp` and `mrp` coalesce `OnChange` calls; `alarm` delivers `OnErr` on
+  the endpoint's goroutine.
+
+Consumers (go.mod of every otfabric repository): profinetctl and
+profinet-interop (`own/go-profinet`) require v0.28.1; they move in their
+own PRs.
+
+### Tests
+
+- `device`: `TestSetCallbackDoesNotStallIdentify` (`Signal`, `Audit`,
+  `Authorize`), `TestSaveDoesNotStallIdentify`,
+  `TestRecordMetricsDoNotWithholdTheResponse`,
+  `TestAlarmMetricsDoNotWithholdTheAlarm`, `TestLateModeledWriteNotStored`
+  (and neither another controller's AR nor a later AR reads it);
+  the staged store: `TestStoreBusyRefusesAnotherChange`,
+  `TestStoreTimeoutFencesUntilReconciled`, `TestStoreErrorNotCommitted`,
+  `TestStoreNoReconcileWhileASaveRuns`,
+  `TestStoreReconcileFailureKeepsTheFence`, `TestStorePanicIsAFailure`,
+  `TestStoreUnchangedStateApplies`, `TestStoreCallAfterClose`.
+- `controller`: `TestOnAlarmDoesNotWithholdTheAck`,
+  `TestMetricsDoNotWithholdTheAck`, `TestOnStateDoesNotHoldTheLifecycle`,
+  `TestMetricsDoNotHoldTheLifecycle` (each for the device concerned and
+  another device of the controller), `TestRefusedOnTheControllersGoroutine`,
+  `TestNotifyKeepsTheNewest`.
+- `rpc`: `TestServerLoggerDoesNotStopTheReadLoop`; `dcp`:
+  `TestResponderLoggerDoesNotStopIdentify`, `TestSetRetransmissionIgnored`,
+  `TestSetsInSequence`;
+  `internal/logx`:
+  `TestLoggerPanicKeepsTheProcess`, `TestLaneLoggerFailures`;
+  `internal/guard`: the bounded queue.
+- `l2`: `TestMatcherBlocksItsSubscriptionOnly`,
+  `TestMatcherPanicSkipsTheFrame`, `TestMatcherFailedCounted`,
+  `TestSubscribeSelector`; `alarm`: `TestErrDoesNotHoldTheManager`,
+  `TestCallbackFailuresAreContained`, `TestCallbackStats`; `rt`:
+  `TestOnUpdateDoesNotHoldTheDispatcher`,
+  `TestOnUpdateFailuresAreContained`, `TestOnUpdateFailedCounted`,
+  `TestOnUpdateOverrun`, `TestProviderFillAndSendOutsideTheLock`; `lldp`:
+  `TestOnChangeDoesNotHoldTheAgent`, `TestOnChangePanicIsContained`,
+  `TestNotificationStats`; `mrp`: `TestOnChangeDoesNotHoldTheRing`,
+  `TestOnChangePanicIsContained`, `TestNotificationsCoalesceAndAbandon`,
+  `TestNotificationFailuresCounted`, `TestNewReleasesOnSubscribeError`.
+- `e2e`: `TestChaosAlarmAckLoss` loses every third frame when it loses
+  both RTA ACK and DATA: losing every other one can lose every ACK of one
+  exchange while its DATA arrives, which no RTA implementation completes;
+  the frame order of v0.29.1 avoided it by chance.
+
+The tests of `device`, `controller`, `rpc`, `dcp`, `internal/logx` and
+the isolation tests of `l2`, `alarm`, `rt`, `lldp` and `mrp` do not pass
+on v0.29.1.
+
+---
+
 ## v0.29.1
 
 **Date:** 2026-12-04

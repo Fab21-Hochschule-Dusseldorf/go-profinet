@@ -27,9 +27,11 @@ type allowEnv struct {
 	mac     ethernet.MAC
 	mu      sync.Mutex
 	audited []AuditEvent
+	r       *Responder
 }
 
 func (e *allowEnv) sets() int {
+	<-e.r.audits.Drained()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	n := 0
@@ -66,6 +68,7 @@ func newAllowEnv(t *testing.T, opts ClientOptions) *allowEnv {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = r.Close() })
+	e.r = r
 	e.mac = dm.HardwareAddr()
 	if opts.Timeout == 0 {
 		opts.Timeout = 200 * time.Millisecond
@@ -193,9 +196,7 @@ func TestSetAllowlist(t *testing.T) {
 			t.Errorf("Allows(%s) false", b)
 		}
 	}
-	if !log.has("WARN dcp: set not allowed dst=" + e.mac.String() + " block=IP/Parameter") {
-		t.Errorf("no log line: %q", log.lines)
-	}
+	waitFor(t, "log line", func() bool { return log.has("WARN dcp: set not allowed dst=" + e.mac.String() + " block=IP/Parameter") })
 	// Identify and Get are not covered.
 	if _, err := e.client.GetIdentity(ctx, e.mac); err != nil {
 		t.Fatal(err)
@@ -246,9 +247,8 @@ func TestSetAllowlistRefusedFails(t *testing.T) {
 			if err := e.client.SetName(ctx, e.mac, "x", false); !errors.Is(err, profinet.ErrNotAllowed) {
 				t.Fatalf("err %v", err)
 			}
-			if !log.has("dcp: SetAllowlist.Refused failed") {
-				t.Fatalf("lines %q", log.lines)
-			}
+			// The client logs through a lane of its own.
+			waitFor(t, "the failure logged", func() bool { return log.has("dcp: SetAllowlist.Refused failed") })
 			if err := e.client.Signal(ctx, e.mac); err != nil {
 				t.Fatal(err)
 			}

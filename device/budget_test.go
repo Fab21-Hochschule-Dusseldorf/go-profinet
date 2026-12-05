@@ -15,6 +15,7 @@ import (
 	"github.com/otfabric/go-profinet/controller"
 	"github.com/otfabric/go-profinet/pnio"
 	"github.com/otfabric/go-profinet/rpc"
+	"github.com/otfabric/go-profinet/store"
 )
 
 // readers returns the record clients of count peers, each at an address
@@ -216,7 +217,8 @@ func TestSourcePrefix(t *testing.T) {
 
 // TestNoApplicationCodeNoReservation (C12): a device that runs no
 // application code takes no reservation, so its request path is as before;
-// any configured callback makes it take one.
+// any configured callback that runs on a request makes it take one;
+// Events and Metrics, delivered on the observation goroutine, do not.
 func TestNoApplicationCodeNoReservation(t *testing.T) {
 	n := newNet(t)
 	d, _ := n.device(nil)
@@ -237,13 +239,15 @@ func TestNoApplicationCodeNoReservation(t *testing.T) {
 	for _, o := range []func(*Config){
 		func(c *Config) { c.Handler = NopHandler{} },
 		func(c *Config) { c.Authorize = allowAllAuthorizer },
-		func(c *Config) { c.Events = func(Event) {} },
-		func(c *Config) { c.Metrics = profinet.NopMetrics{} },
+		func(c *Config) { c.Store = store.NewMemory() },
 	} {
 		var c Config
 		o(&c)
 		if !(&Device{cfg: c}).needsBudget() {
 			t.Fatalf("%+v reserves nothing", c)
 		}
+	}
+	if (&Device{cfg: Config{Events: func(Event) {}, Metrics: profinet.NopMetrics{}}}).needsBudget() {
+		t.Fatal("observations reserve")
 	}
 }

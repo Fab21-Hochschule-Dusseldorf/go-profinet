@@ -970,9 +970,7 @@ func TestResponderGetSet(t *testing.T) {
 	if _, ok := call(devMAC, &Frame{Service: ServiceGet, Blocks: []Block{{ID: DeviceName}}}); ok {
 		t.Fatal("oversize response sent")
 	}
-	if !log.has("ERROR dcp: encode Get response") {
-		t.Fatalf("log %v", log.msgs)
-	}
+	waitFor(t, "log line", func() bool { return log.has("ERROR dcp: encode Get response") })
 	// A response that exceeds the MTU of the port is logged.
 	st.mu.Lock()
 	st.id.NameOfStation = strings.Repeat("n", 300)

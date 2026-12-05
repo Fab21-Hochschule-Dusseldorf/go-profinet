@@ -35,15 +35,16 @@ type EndpointConfig struct {
 	// on the endpoint's own goroutine (it may call Send). The slice is a
 	// copy. DATA PDUs that arrive while it runs wait in a queue of 32;
 	// when that is full they are left to the peer's retransmission
-	// (EndpointStats.Busy). It must not call the endpoint's Close,
-	// which waits for that goroutine. A run-time failure in it is not
-	// recovered.
+	// (EndpointStats.Busy). One that panics or ends its goroutine
+	// (runtime.Goexit) is counted (EndpointStats.Failed) and the
+	// endpoint goes on with the next PDU.
 	OnData func(varPart []byte)
 	// OnErr is called when the peer sends an ERR PDU (an abort), on the
-	// manager's receiving goroutine: it must not block, and it must not
-	// call Manager.Close or the Close of an endpoint, which wait for a
-	// goroutine it may hold up. To end the AR, hand the work to another
-	// goroutine. A run-time failure in it is not recovered.
+	// endpoint's own goroutine as OnData is: the manager's receiving
+	// goroutine, which routes the PDUs of every endpoint, never waits
+	// for it. ERR PDUs that arrive while it runs are reported by one
+	// more call, with the status of the last. One that panics or ends
+	// its goroutine is counted as OnData is.
 	OnErr func(status pnio.Status)
 }
 
@@ -53,6 +54,9 @@ type EndpointStats struct {
 	// Busy counts DATA PDUs left unacknowledged because the application
 	// had not taken the previous ones yet; the peer retransmits them.
 	Busy uint64
+	// Failed counts the OnData and OnErr calls that panicked or ended
+	// their goroutine; Abandoned the call Close stopped waiting for.
+	Failed, Abandoned uint64
 }
 
 // Endpoint is the alarm sender and receiver of one priority of one AR:
@@ -86,14 +90,20 @@ type Endpoint struct {
 	failed error
 
 	deliver chan []byte
-	done    chan struct{}
+	// errSt is the status of the last ERR PDU not yet reported to OnErr
+	// (guarded by mu); errSig tells the endpoint's goroutine.
+	errSt  *pnio.Status
+	errSig chan struct{}
+	// ran is closed when the endpoint's goroutine has stopped.
+	ran  chan struct{}
+	done chan struct{}
 	// life ends at Close; it bounds the retransmissions of a Transfer.
 	life     context.Context
 	stopLife context.CancelFunc
 	once     sync.Once
-	wg       sync.WaitGroup
 
 	sent, received, retrans, dups, oos, acks, nacks, busy atomic.Uint64
+	cbFailed, abandoned                                   atomic.Uint64
 }
 
 func newEndpoint(m *Manager, cfg EndpointConfig) *Endpoint {
@@ -112,6 +122,8 @@ func newEndpoint(m *Manager, cfg EndpointConfig) *Endpoint {
 		lastRecv: InitialAckSeq,
 		expect:   InitialSendSeq,
 		deliver:  make(chan []byte, 32),
+		errSig:   make(chan struct{}, 1),
+		ran:      make(chan struct{}),
 		done:     make(chan struct{}),
 		slot:     make(chan struct{}, 1),
 	}
@@ -119,7 +131,6 @@ func newEndpoint(m *Manager, cfg EndpointConfig) *Endpoint {
 	if cfg.High {
 		e.frameID = pnio.FrameIDAlarmHigh
 	}
-	e.wg.Add(1)
 	go e.run()
 	return e
 }
@@ -132,21 +143,51 @@ func (e *Endpoint) Stats() EndpointStats {
 	return EndpointStats{
 		Sent: e.sent.Load(), Received: e.received.Load(), Retransmits: e.retrans.Load(),
 		Duplicates: e.dups.Load(), OutOfSequence: e.oos.Load(), Acks: e.acks.Load(), Nacks: e.nacks.Load(), Busy: e.busy.Load(),
+		Failed: e.cbFailed.Load(), Abandoned: e.abandoned.Load(),
 	}
 }
 
+// run delivers the PDUs and ERRs to the application. A callback that
+// ends the goroutine (runtime.Goexit) is counted, and a new goroutine
+// goes on.
 func (e *Endpoint) run() {
-	defer e.wg.Done()
+	clean := false
+	defer func() {
+		if !clean {
+			e.cbFailed.Add(1)
+			go e.run()
+		}
+	}()
 	for {
 		select {
 		case d := <-e.deliver:
-			if e.cfg.OnData != nil {
-				e.cfg.OnData(d)
+			if f := e.cfg.OnData; f != nil {
+				e.call(func() { f(d) })
+			}
+		case <-e.errSig:
+			e.mu.Lock()
+			st := e.errSt
+			e.errSt = nil
+			e.mu.Unlock()
+			if f := e.cfg.OnErr; f != nil && st != nil {
+				e.call(func() { f(*st) })
 			}
 		case <-e.done:
+			clean = true
+			close(e.ran)
 			return
 		}
 	}
+}
+
+// call runs a callback; one that panics is counted.
+func (e *Endpoint) call(f func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			e.cbFailed.Add(1)
+		}
+	}()
+	f()
 }
 
 func (e *Endpoint) transmit(ctx context.Context, p *PDU) error {
@@ -443,7 +484,15 @@ func (e *Endpoint) handle(p *PDU) {
 			st = pnio.StatusFromUint32(binary.BigEndian.Uint32(p.VarPart))
 		}
 		if e.cfg.OnErr != nil {
-			e.cfg.OnErr(st)
+			// Reported on the endpoint's goroutine; a later ERR replaces
+			// one not reported yet.
+			e.mu.Lock()
+			e.errSt = &st
+			e.mu.Unlock()
+			select {
+			case e.errSig <- struct{}{}:
+			default:
+			}
 		}
 	case PDUAck:
 		e.acks.Add(1)
@@ -499,14 +548,25 @@ func (e *Endpoint) handle(p *PDU) {
 	}
 }
 
+// closeTimeout bounds how long Close waits for an OnData or OnErr call.
+const closeTimeout = time.Second
+
 // Close stops the endpoint and unregisters it. It is safe to call more
-// than once and from multiple goroutines.
+// than once and from multiple goroutines. It waits at most one second
+// for an OnData or OnErr call in progress; past it, the call is
+// abandoned (EndpointStats.Abandoned), so Close may be called from one.
 func (e *Endpoint) Close() {
 	e.once.Do(func() {
 		close(e.done)
 		e.stopLife()
 		e.mgr.remove(e)
-		e.wg.Wait()
+		t := time.NewTimer(closeTimeout)
+		select {
+		case <-e.ran:
+		case <-t.C:
+			e.abandoned.Add(1)
+		}
+		t.Stop()
 		// Wait for a Send or a Transfer holding the slot: each ends at
 		// done. The slot stays taken; a later acquire sees done.
 		e.slot <- struct{}{}
@@ -537,13 +597,10 @@ type Manager struct {
 
 // NewManager starts routing alarm PDUs received on mux.
 func NewManager(mux *l2.Mux) (*Manager, error) {
-	sub, err := mux.Subscribe(func(f *ethernet.Frame) bool {
-		if f.EtherType != ethernet.EtherTypeProfinet || len(f.Payload) < 2 {
-			return false
-		}
-		id := binary.BigEndian.Uint16(f.Payload)
-		return id == pnio.FrameIDAlarmHigh || id == pnio.FrameIDAlarmLow
-	}, 256)
+	sub, err := mux.SubscribeSelector(l2.Selector{FrameIDs: []l2.FrameIDRange{
+		{First: pnio.FrameIDAlarmHigh, Last: pnio.FrameIDAlarmHigh},
+		{First: pnio.FrameIDAlarmLow, Last: pnio.FrameIDAlarmLow},
+	}}, 256)
 	if err != nil {
 		return nil, err
 	}

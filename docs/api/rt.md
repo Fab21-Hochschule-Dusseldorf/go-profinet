@@ -142,6 +142,16 @@ type Consumer struct {
 	// hmu serializes Handle: its scratch copy of the C_SDU is handed to
 	// onUpdate outside mu.
 
+	// inline is the library's own update function (hook.RTInline), run
+	// on the receiving goroutine.
+
+	// onUpdate is the application's, run on the consumer's delivery
+	// goroutine: box holds the newest C_SDU not yet delivered (boxFull)
+	// and its status, delivering is set while a delivery goroutine runs
+	// (all guarded by bmu).
+
+	// out is the delivery goroutine's copy for onUpdate.
+
 }
 ```
 
@@ -193,7 +203,7 @@ Handle processes one received frame.
 func (c *Consumer) OnUpdate(fn func(cSDU []byte, s DataStatus))
 ```
 
-OnUpdate registers a function called, on the receiving goroutine, with every accepted C\_SDU and its DataStatus, one call at a time, in the order of the frames. It is called without the consumer's lock, with a copy that is valid until it returns: it may call the consumer's other methods, and it must not block or retain the slice.
+OnUpdate registers a function called with the accepted C\_SDUs and their DataStatus, one call at a time and in the order of the frames, on a delivery goroutine of the consumer that the receiving goroutine (which serves every consumer of a Dispatcher) never waits for. When frames arrive faster than fn returns, it gets the newest C\_SDU and the ones it missed are counted (ConsumerStats.Overrun). It is called without the consumer's lock, with a copy that is valid until it returns: it may call the consumer's other methods, and it must not retain the slice. One that panics or ends its goroutine (runtime.Goexit) is counted (ConsumerStats.Failed) and the next C\_SDU is delivered.
 
 #### func (Consumer) Read
 
@@ -257,6 +267,10 @@ type ConsumerStats struct {
 	Expired uint64
 	// LastCounter is the cycle counter of the last accepted frame.
 	LastCounter uint16
+	// Overrun counts the C_SDUs OnUpdate did not get because a newer one
+	// arrived before it took them; Failed the OnUpdate calls that
+	// panicked or ended their goroutine.
+	Overrun, Failed uint64
 }
 ```
 
@@ -498,7 +512,10 @@ IOPSOffset returns the offset of the object's provider status.
 
 ```go
 type Provider struct {
-	// contains filtered or unexported fields
+
+	// tick serializes Tick, which calls Fill and Send without mu; cur is
+	// its copy of the C_SDU and frame its buffer (tick held).
+
 }
 ```
 
@@ -558,7 +575,7 @@ Stats returns a snapshot of the counters.
 func (p *Provider) Tick(ctx context.Context)
 ```
 
-Tick sends one frame.
+Tick sends one frame. It calls Fill and Send without the provider's lock.
 
 #### func (Provider) Update
 
@@ -582,11 +599,15 @@ type ProviderConfig struct {
 	// CounterStep is SendClockFactor × ReductionRatio: the cycle counter
 	// advances by it with every frame.
 	CounterStep uint16
-	// Send transmits a frame; it must not retain the buffer.
+	// Send transmits a frame; it must not retain the buffer. It is called
+	// by Tick without the provider's lock.
 	Send func(ctx context.Context, frame []byte) error
-	// Fill, when set, is called with the C_SDU before every frame, under
-	// the provider's lock, to bring it up to date. It must not block or
-	// retain the slice.
+	// Fill, when set, is called by Tick before every frame, without the
+	// provider's lock, with a copy of the C_SDU to bring up to date; what
+	// it leaves in the slice is sent and becomes the C_SDU (an Update made
+	// while it runs is replaced). It must not retain the slice. Update,
+	// SetDataStatus and the provider's other methods never wait for Fill
+	// or Send; only the next Tick does.
 	Fill func(cSDU []byte)
 }
 ```

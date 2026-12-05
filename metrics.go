@@ -14,10 +14,12 @@ import "time"
 // device the controller's (CMInitiatorStationName). States are the names
 // the controller's State and the device's ARState print.
 //
-// The methods are called synchronously on the protocol path, possibly from
-// several goroutines at once; implementations must be safe for concurrent
-// use and must not block (increment a counter, send on a buffered
-// channel). Embed [NopMetrics] to implement only the callbacks you need
+// A controller and a device call the methods on a goroutine of their own,
+// one at a time and in the order of the events, through a bounded queue:
+// no protocol goroutine waits for them, and one that blocks delays only
+// the observations after it. Those that do not fit are dropped and
+// counted in the component's Stats (CallbackStats.Observations), as are
+// methods that panic. Embed [NopMetrics] to implement only the callbacks you need
 // and to stay compatible when methods are added.
 type Metrics interface {
 	// OnStateChange is called for every state change of a controller's
@@ -113,4 +115,33 @@ type CallbackStats struct {
 	// AbandonedTotal counts every callback abandoned since the component
 	// started.
 	AbandonedTotal uint64
+	// Observations counts the observation callbacks the component
+	// delivers on a goroutine of its own (Metrics, Events, audit events,
+	// change notifications), which none of its protocol goroutines waits
+	// for.
+	Observations ObservationStats
+	// Log counts the entries of the component's Logger, which it delivers
+	// the same way.
+	Log ObservationStats
+}
+
+// ObservationStats count observations a component delivers to the
+// application on a goroutine of its own, in their order, through a
+// bounded queue: the goroutine that observes never waits for the
+// application. An observation that does not fit is dropped and counted,
+// so a gap is visible here even while the application's callback blocks.
+type ObservationStats struct {
+	// Delivered counts the observations the application's callback
+	// returned from.
+	Delivered uint64
+	// Dropped counts the observations not delivered: those that did not
+	// fit in the queue, those made after Close and those still queued
+	// when Close stopped waiting.
+	Dropped uint64
+	// Failed counts the callbacks that panicked or ended their goroutine
+	// (runtime.Goexit); delivery goes on with the next observation.
+	Failed uint64
+	// Abandoned counts the callbacks Close stopped waiting for: they end
+	// on their own goroutine.
+	Abandoned uint64
 }

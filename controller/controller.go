@@ -64,7 +64,8 @@ type Config struct {
 	// through a bounded queue (profinet.Logger). nil logs nothing.
 	Logger profinet.Logger
 	// Metrics receives the state changes, connects, aborts, record
-	// accesses, alarms and retries of every device. nil collects nothing.
+	// accesses, alarms and retries of every device, on the controller's
+	// observation goroutine (see profinet.Metrics). nil collects nothing.
 	// A request an allow-list refused is not a record access: it is
 	// reported to Allowed.Refused only.
 	Metrics profinet.Metrics
@@ -75,9 +76,9 @@ type Config struct {
 	// keeps a copy. Set it or DCP.Allowed, not both.
 	Allowed *Allowlist
 	// CloseTimeout bounds how long Device.Close and Close wait for
-	// application code: the OnState, OnAlarm and Metrics calls a device's
-	// goroutines still wait for. Close then stops waiting for them: they
-	// are abandoned, counted in Callbacks until they return, and the
+	// application code: the OnState and OnAlarm calls still queued for a
+	// device. Close then stops waiting for them: the call in progress is
+	// abandoned, the rest dropped, both counted in Device.Stats, and the
 	// device makes no further call to them. Zero means 5 s.
 	CloseTimeout time.Duration
 }
@@ -89,9 +90,9 @@ type Controller struct {
 	// lane delivers the log entries to Config.Logger; nil without one.
 	lane *logx.Lane
 	met  profinet.Metrics
-	// exec runs and accounts for the application callbacks of every
-	// device; the account outlives the devices' ARs and the devices.
-	exec   *guard.Exec
+	// obs delivers Metrics and Allowed.Refused on a goroutine of its own;
+	// nil when the application configured neither.
+	obs    *guard.Queue[func()]
 	allow  *allow
 	object rpc.UUID
 	// rpcPort is cfg.RPCPort, validated by New.
@@ -189,21 +190,26 @@ func New(cfg Config) (*Controller, error) {
 		}
 		cfg.DCP.Allowed = cfg.Allowed.dcpAllowlist()
 	}
-	// A configured Metrics runs guarded: a method that panics or ends its
-	// goroutine changes nothing the controller does.
-	x := guard.NewExec()
+	// Metrics and the allow-list's refusals reach the application on a
+	// goroutine of their own, through a bounded queue: no goroutine of the
+	// controller waits for them.
+	var obs *guard.Queue[func()]
+	if cfg.Metrics != nil || allowed != nil && allowed.refused != nil {
+		obs = guard.NewFuncQueue(0, func(err error) { log.Warnf("controller: observation: %v", err) })
+	}
+	allowed.observe(obs)
 	var met profinet.Metrics = profinet.NopMetrics{}
 	if cfg.Metrics != nil {
-		met = guard.Metrics(cfg.Metrics, log, "controller", x, nil)
+		met = guard.ObserveMetrics(cfg.Metrics, obs)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(ownContext(context.Background()))
 	c := &Controller{
 		cfg:     cfg,
 		rpcPort: rpcPort,
 		log:     log,
 		lane:    lane,
 		met:     met,
-		exec:    x,
+		obs:     obs,
 		allow:   allowed,
 		object:  pnio.ObjectUUID(cfg.Instance, cfg.DeviceID, cfg.VendorID),
 		mux:     cfg.Mux,
@@ -301,18 +307,21 @@ func (c *Controller) Device(name string) (*Device, bool) {
 	return d, ok
 }
 
-// Callbacks counts the application callbacks the controller runs for its
-// devices (OnState, OnAlarm, Metrics), and those it stopped waiting for
-// when a device closed.
-func (c *Controller) Callbacks() profinet.CallbackStats { return c.exec.Stats() }
+// Callbacks counts the application callbacks the controller runs, and
+// those it stopped waiting for. Observations counts the Metrics and
+// Allowed.Refused calls; the OnState and OnAlarm calls of each device are
+// counted in its Stats.
+func (c *Controller) Callbacks() profinet.CallbackStats {
+	return profinet.CallbackStats{Observations: c.obs.Stats(), Log: logx.StatsOf(c.lane)}
+}
 
 // Close releases every AR and stops the controller. It is safe to call
 // more than once and from multiple goroutines; a call made while another
 // is in progress returns at once, before that one has finished. It closes
 // the devices at once, each as Device.Close does, so it waits for
-// application code at most Config.CloseTimeout, and for the Logger to
-// take the log entries still queued at most one second more; it may be
-// called from OnState or OnAlarm.
+// application code at most Config.CloseTimeout, and for the Metrics and
+// the Logger to take the observations and log entries still queued at
+// most one second more; it may be called from OnState or OnAlarm.
 func (c *Controller) Close() error {
 	c.mu.Lock()
 	if c.closed {
@@ -334,7 +343,6 @@ func (c *Controller) Close() error {
 		}(d)
 	}
 	wg.Wait()
-	c.exec.Stop()
 	c.cancel()
 	c.wg.Wait()
 	if c.rpcSrv != nil {
@@ -355,7 +363,11 @@ func (c *Controller) Close() error {
 	if c.sched != nil {
 		c.sched.Close()
 	}
-	closeLane(c.lane)
+	end := time.Now().Add(laneCloseTimeout)
+	c.obs.Close(time.Until(end))
+	if c.lane != nil {
+		c.lane.Close(time.Until(end))
+	}
 	return nil
 }
 
@@ -448,10 +460,4 @@ func closeLane(l *logx.Lane) {
 	if l != nil {
 		l.Close(laneCloseTimeout)
 	}
-}
-
-// abandoned reports an error of a callback the controller stopped waiting
-// for, or did not start because its device closed.
-func abandoned(err error) bool {
-	return errors.Is(err, guard.ErrAbandoned) || errors.Is(err, guard.ErrStopped)
 }

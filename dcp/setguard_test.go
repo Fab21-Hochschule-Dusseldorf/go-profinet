@@ -63,6 +63,7 @@ func TestSetGuardRejects(t *testing.T) {
 		t.Fatalf("get %+v %v", id, err)
 	}
 	rejected := 0
+	<-r.audits.Drained()
 	for _, e := range audit.events() {
 		switch e.Outcome {
 		case AuditRejectedByAR:
@@ -105,10 +106,11 @@ func TestSetGuardReadOnlyFirst(t *testing.T) {
 	st := &guardStation{spyStation: newSpy()}
 	st.reject.Store(true)
 	audit := &auditLog{}
-	_, c, _ := newResponderClient(t, st, ResponderOptions{Policy: Policy{ReadOnly: true, Audit: audit.add}})
+	r, c, _ := newResponderClient(t, st, ResponderOptions{Policy: Policy{ReadOnly: true, Audit: audit.add}})
 	if err := c.SetName(context.Background(), devMAC, "new", true); !isBlockError(err, BlockErrorSetNotPossible) {
 		t.Fatalf("set name: %v", err)
 	}
+	<-r.audits.Drained()
 	ev := audit.events()
 	if len(ev) != 1 || ev[0].Outcome != AuditReadOnly {
 		t.Fatalf("audit %+v", ev)

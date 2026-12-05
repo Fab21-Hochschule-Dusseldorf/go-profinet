@@ -135,14 +135,17 @@ type Config struct {
 	// Profile is the timer profile; zero means Profile200.
 	Profile Profile
 	// OnChange is called after the ring state or a port state changed.
-	// It runs on the entity's goroutines (the link poll, the receiver
-	// of each ring port, a timer); calls may overlap. It is never
-	// called with the entity's lock held and must not block. It may
-	// call Status; it must not call Close, which waits for the
-	// goroutine the callback runs on. A run-time failure in it is not
-	// recovered.
+	// It runs on a notification goroutine of the entity, one call at a
+	// time, which the ring state machine never waits for: changes made
+	// while it runs lead to one more call once it returns (they are
+	// coalesced). It is never called with the entity's lock held and may
+	// call Status and Close. One that panics or ends its goroutine
+	// (runtime.Goexit) is counted (Notifications) and the next change is
+	// reported.
 	OnChange func()
-	Logger   profinet.Logger
+	// Logger receives diagnostics, on a goroutine of the entity through a
+	// bounded queue (profinet.Logger). nil logs nothing.
+	Logger profinet.Logger
 }
 ```
 
@@ -160,6 +163,9 @@ Validate reports whether New accepts cfg, with the error New would return (match
 
 ```go
 type Entity struct {
+
+	// notes delivers OnChange (nil without one); lane the log entries
+	// when the entity owns it.
 
 	// acting is RoleManager or RoleClient: an automatic manager changes
 	// it; ringMAC and ringPrio are the manager it gave way to, and
@@ -205,7 +211,15 @@ New starts an entity.
 func (e *Entity) Close() error
 ```
 
-Close stops the entity. The ring ports keep their last state: once Close has returned the entity changes no port state, flushes nothing and calls OnChange no more, also not from a timer that was already due. It is safe to call more than once and from multiple goroutines. It must not be called from OnChange: it waits for the goroutine that runs the callback.
+Close stops the entity. The ring ports keep their last state: once Close has returned the entity changes no port state, flushes nothing and starts no OnChange call any more, also not from a timer that was already due. It is safe to call more than once and from multiple goroutines. It waits at most one second for an OnChange call in progress or pending; past it, the call is abandoned (counted in Notifications), so Close may be called from OnChange.
+
+#### func (Entity) Notifications
+
+```go
+func (e *Entity) Notifications() profinet.ObservationStats
+```
+
+Notifications counts the OnChange calls: delivered, coalesced into a pending one (Dropped), failed, and abandoned by Close.
 
 #### func (Entity) Status
 

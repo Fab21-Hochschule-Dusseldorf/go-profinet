@@ -146,6 +146,7 @@ func TestReadOnly(t *testing.T) {
 		t.Fatalf("station changed: %+v", st)
 	}
 	st.mu.Unlock()
+	<-r.audits.Drained()
 	ev := audit.events()
 	var got []string
 	for _, e := range ev {
@@ -161,13 +162,15 @@ func TestReadOnly(t *testing.T) {
 	if s := r.Stats(); s.Refused != 4 {
 		t.Fatalf("stats %+v", s)
 	}
-	logMu.Lock()
-	out := logBuf.String()
-	logMu.Unlock()
-	if !strings.Contains(out, `msg="dcp audit"`) || !strings.Contains(out, "source=02:00:00:00:00:10") || !strings.Contains(out, "block=Device/NameOfStation") ||
-		!strings.Contains(out, "outcome=read-only") || !strings.Contains(out, `error="SET not possible by local reasons"`) {
-		t.Fatalf("log %s", out)
+	// The responder logs on a goroutine of its own.
+	logged := func() bool {
+		logMu.Lock()
+		out := logBuf.String()
+		logMu.Unlock()
+		return strings.Contains(out, `msg="dcp audit"`) && strings.Contains(out, "source=02:00:00:00:00:10") && strings.Contains(out, "block=Device/NameOfStation") &&
+			strings.Contains(out, "outcome=read-only") && strings.Contains(out, `error="SET not possible by local reasons"`)
 	}
+	waitFor(t, "the audit logged", logged)
 }
 
 type lockedWriter struct {
@@ -214,9 +217,9 @@ func TestDefaultAudits(t *testing.T) {
 		ev[1].Error != BlockErrorSetNotPossible || ev[1].Qualifier != ResetDevice || ev[2].Service != 9 || ev[2].Outcome != AuditUnsupported || ev[2].Source != rawMAC {
 		t.Fatalf("events %+v", ev)
 	}
-	if !log.has("INFO dcp audit: Set from 02:00:00:00:00:10 block Device/NameOfStation qualifier 0 applied") {
-		t.Fatalf("log %v", log.msgs)
-	}
+	waitFor(t, "log line", func() bool {
+		return log.has("INFO dcp audit: Set from 02:00:00:00:00:10 block Device/NameOfStation qualifier 0 applied")
+	})
 	if s := r.Stats(); s.Refused != 1 || s.RateLimited != 0 {
 		t.Fatalf("stats %+v", s)
 	}
@@ -258,6 +261,7 @@ func TestRateLimits(t *testing.T) {
 		t.Fatalf("stats %+v", s)
 	}
 	var limited []string
+	<-r.audits.Drained()
 	for _, e := range audit.events() {
 		if e.Outcome == AuditRateLimited {
 			limited = append(limited, fmt.Sprintf("%s %s", e.Service, e.Source))

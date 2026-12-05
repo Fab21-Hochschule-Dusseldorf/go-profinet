@@ -7,8 +7,10 @@ import (
 	"context"
 	"log"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -114,7 +116,12 @@ func TestLaneNeverWaits(t *testing.T) {
 		t.Fatal("Close reported the lane stopped while the Logger blocks")
 	}
 	close(g.gate)
-	<-l.done
+	if !l.Close(time.Minute) {
+		t.Fatal("the lane did not stop once the Logger returned")
+	}
+	if st := l.Stats(); st.Abandoned != 1 || st.Delivered != 0 {
+		t.Fatalf("stats %+v", st)
+	}
 	if l.Dropped() != 3+LaneSize {
 		t.Fatalf("dropped %d after Close", l.Dropped())
 	}
@@ -189,5 +196,58 @@ func TestLaneLevel(t *testing.T) {
 	out := buf.String()
 	if strings.Contains(out, "skipped") || !strings.Contains(out, "info") || !strings.Contains(out, "taken") || l.Dropped() != 0 {
 		t.Fatalf("dropped %d:\n%s", l.Dropped(), out)
+	}
+}
+
+type panicLogger struct{ n atomic.Int32 }
+
+func (p *panicLogger) Debugf(string, ...any) { p.n.Add(1); panic("logger") }
+func (p *panicLogger) Infof(string, ...any)  { p.n.Add(1); panic("logger") }
+func (p *panicLogger) Warnf(string, ...any)  { p.n.Add(1); runtime.Goexit() }
+func (p *panicLogger) Errorf(string, ...any) { p.n.Add(1) }
+
+// TestLaneLoggerFailures: a Logger that panics or ends its goroutine
+// does not end the process or the lane: the entry is counted as failed
+// and the next one is delivered.
+func TestLaneLoggerFailures(t *testing.T) {
+	p := &panicLogger{}
+	l := NewLane()
+	lg := l.Logger(p)
+	lg.Infof("a")
+	lg.Warnf("b")
+	lg.Errorf("c")
+	if !l.Close(time.Minute) {
+		t.Fatal("not stopped")
+	}
+	if st := l.Stats(); st.Failed != 2 || st.Delivered != 1 || p.n.Load() != 3 {
+		t.Fatalf("stats %+v, %d calls", st, p.n.Load())
+	}
+}
+
+// TestOwned: a component given no Logger gets no lane, one given a lane
+// Logger logs through that lane, and one given another Logger gets a
+// lane of its own.
+func TestOwned(t *testing.T) {
+	if l, lg := Owned(nil); l != nil || lg == nil {
+		t.Fatal("nil Logger")
+	}
+	CloseOwned(nil, 0)
+	if StatsOf(nil) != (profinet.ObservationStats{}) {
+		t.Fatal("stats of none")
+	}
+	outer := NewLane()
+	defer outer.Close(time.Minute)
+	in := outer.Logger(profinet.NopLogger())
+	if l, lg := Owned(in); l != nil || lg != in {
+		t.Fatal("a lane Logger was wrapped again")
+	}
+	l, lg := Owned(profinet.NopLogger())
+	if l == nil || lg == nil {
+		t.Fatal("no lane")
+	}
+	lg.Infof("x")
+	CloseOwned(l, time.Minute)
+	if StatsOf(l).Delivered != 1 {
+		t.Fatalf("stats %+v", StatsOf(l))
 	}
 }

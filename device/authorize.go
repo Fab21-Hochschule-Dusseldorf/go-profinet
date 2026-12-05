@@ -184,12 +184,14 @@ type Stats struct {
 	Callbacks profinet.CallbackStats
 	// Busy counts the RPC requests refused at once because every
 	// reservation for application code was taken. When the application
-	// configured a Handler, Authorize, Events, Store or Metrics, at most 6
+	// configured a Handler, Authorize or Store, at most 6
 	// of the RPC server's 8 workers serve a Connect, Control, Read or
 	// Write at a time, one source (an IPv4 address or an IPv6 /64) one of
 	// them, and a reservation is held until the request's callbacks
 	// return, abandoned ones included; a Release is always served.
 	Busy uint64
+	// Store counts the saves of Config.Store.
+	Store StoreStats
 }
 
 // ARStats are the cyclic counters of one IOCAR.
@@ -207,6 +209,12 @@ type ARStats struct {
 // Stats returns the device's counters.
 func (d *Device) Stats() Stats {
 	s := Stats{Callbacks: d.exec.Stats(), Busy: d.busy.Load()}
+	s.Callbacks.Observations = d.obs.Stats()
+	d.storeMu.Lock()
+	s.Store = d.storeStats
+	s.Store.Uncertain = d.storeFenced
+	d.storeMu.Unlock()
+	s.Callbacks.Log = logx.StatsOf(d.lane)
 	d.mu.Lock()
 	r := d.dcpR
 	ars := make([]*ar, 0, len(d.ars))
@@ -308,15 +316,13 @@ func (d *Device) decided(r Request, a *ar, st pnio.Status, err error) {
 	d.emit(e)
 }
 
-// emit hands an event to Config.Events; one that panics or ends its
-// goroutine changes nothing.
+// emit queues an event for Config.Events on the observation goroutine;
+// one that does not fit is dropped and counted.
 // Callers check that Config.Events is set.
 func (d *Device) emit(e Event) {
 	f := d.cfg.Events
 	e.Time = time.Now()
-	if err := d.exec.Call(nil, func() { f(e) }); err != nil && !abandoned(err) {
-		d.log.Warnf("device: Events: %v", err)
-	}
+	d.obs.Post(func() { f(e) })
 }
 
 // recordRefusal returns the error the device answers a refused record operation
