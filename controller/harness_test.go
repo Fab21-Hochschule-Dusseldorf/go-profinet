@@ -146,6 +146,8 @@ type fakeDev struct {
 
 	mu       sync.Mutex
 	identity dcp.Identity
+	// dcpR answers DCP for the device; set tells it of identity changes.
+	dcpR *dcp.Responder
 	// raw answers a call with a whole NDR response body; nil falls
 	// through to the defaults.
 	raw func(op pnio.OpNum, blocks []byte) []byte
@@ -167,6 +169,7 @@ func (n *tnet) fake(name string) *fakeDev {
 		n.t.Fatal(err)
 	}
 	n.t.Cleanup(func() { _ = r.Close() })
+	f.dcpR = r
 	sc, err := nd.stack.ListenPacket(context.Background(), "udp4", ":34964")
 	if err != nil {
 		n.t.Fatal(err)
@@ -190,7 +193,11 @@ func (n *tnet) fake(name string) *fakeDev {
 func (f *fakeDev) set(fn func(f *fakeDev)) {
 	f.mu.Lock()
 	fn(f)
+	id := f.identity
 	f.mu.Unlock()
+	if f.dcpR != nil {
+		f.dcpR.SetIdentity(id)
+	}
 }
 
 type fakeStation struct{ f *fakeDev }

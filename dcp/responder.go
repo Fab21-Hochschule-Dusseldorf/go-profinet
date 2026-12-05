@@ -14,14 +14,18 @@ import (
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/ethernet"
 	"github.com/otfabric/go-profinet/internal/guard"
+	"github.com/otfabric/go-profinet/internal/hook"
 	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/l2"
 )
 
 // Station is what a [Responder] answers for: the device's identity and the
-// effect of Set requests. An IO-Device implements it. Identity is called
-// on the responder's goroutine, for each Identify and Get it answers, and
-// must return at once. The Set methods (and SetGuard.RejectSets) are
+// effect of Set requests. An IO-Device implements it. The responder
+// answers Identify, Get and Hello from a snapshot of the identity, never
+// by calling Identity on its goroutine: NewResponder takes the snapshot
+// on the caller's goroutine, the Set goroutine takes it again after each
+// Set request, and [Responder.SetIdentity] replaces it when the identity
+// changes otherwise. The Set methods (and SetGuard.RejectSets) are
 // called on the responder's Set goroutine, one Set request at a time:
 // the responder goes on answering Identify and Get while they run, and
 // refuses another requester's Set with BlockErrorResource until the Set
@@ -106,6 +110,10 @@ type ResponderStats struct {
 	RateLimited, Refused uint64
 	// Hello is the number of DCP Hello requests sent.
 	Hello uint64
+	// IdentityFailed counts the calls of Station.Identity after a Set
+	// that panicked, ended their goroutine or that Close stopped waiting
+	// for: the responder answers with the snapshot it had.
+	IdentityFailed uint64
 	// Callbacks counts the policy's decisions (Policy.Authorize) and the
 	// station's Set methods that run, and those the responder stopped
 	// waiting for when it closed; Callbacks.Observations counts the
@@ -123,8 +131,15 @@ type Responder struct {
 	delay   time.Duration
 
 	identify, get, set, malformed, ignored, hellos atomic.Uint64
-	rateLimited, refused                           atomic.Uint64
-	pendingIdentify                                atomic.Int32
+	identityFailed                                 atomic.Uint64
+	// ident is the snapshot of the station's identity that Identify, Get
+	// and Hello answer with; live, set by the device through
+	// hook.DCPLiveIdentity, is the library's own identity function, which
+	// does not block and is called instead.
+	ident                atomic.Pointer[Identity]
+	live                 atomic.Pointer[func() Identity]
+	rateLimited, refused atomic.Uint64
+	pendingIdentify      atomic.Int32
 
 	// identifyLim and setLim are the policy's rate limits (nil: none);
 	// only the run goroutine uses them.
@@ -182,9 +197,11 @@ func NewResponder(mux *l2.Mux, station Station, opts ResponderOptions) (*Respond
 		logx.CloseOwned(lane, 0)
 		return nil, err
 	}
+	id := cloneIdentity(station.Identity())
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Responder{mux: mux, sub: sub, station: station, opts: opts, log: log, lane: lane, ctx: ctx, cancel: cancel, txFor: transactionHold, exec: guard.NewExec(),
 		identifyLim: newLimiter(pol.IdentifyLimit, pol.Sources), setLim: newLimiter(pol.SetLimit, pol.Sources)}
+	r.ident.Store(&id)
 	if pol.Audit != nil {
 		r.audits = guard.NewFuncQueue(0, func(err error) { log.Warnf("dcp: Audit: %v", err) })
 	}
@@ -221,9 +238,62 @@ func (r *Responder) Stats() ResponderStats {
 		Hello:     r.hellos.Load(),
 		Callbacks: r.callbacks(),
 
+		IdentityFailed: r.identityFailed.Load(),
+
 		RateLimited: r.rateLimited.Load(),
 		Refused:     r.refused.Load(),
 	}
+}
+
+// SetIdentity replaces the identity the responder answers Identify, Get
+// and Hello with (its MAC address is the port's, whatever id says). Call
+// it when the station's identity changes other than by a DCP Set, after
+// which the responder takes it again itself. It keeps a copy.
+func (r *Responder) SetIdentity(id Identity) {
+	id = cloneIdentity(id)
+	r.ident.Store(&id)
+}
+
+// identity returns the identity to answer with: the library's own
+// function when the device registered one, the snapshot otherwise. The
+// caller may change the copy's fields but not its slices' elements.
+func (r *Responder) identity() Identity {
+	if f := r.live.Load(); f != nil {
+		return (*f)()
+	}
+	return *r.ident.Load()
+}
+
+// refreshIdentity takes the station's identity again after a Set, on
+// the Set goroutine; one that fails or that Close stops waiting for
+// leaves the snapshot as it was and is counted.
+func (r *Responder) refreshIdentity() {
+	if r.live.Load() != nil {
+		return
+	}
+	id, err := guard.Do(r.exec, nil, r.station.Identity)
+	if err != nil {
+		r.identityFailed.Add(1)
+		if !errors.Is(err, guard.ErrAbandoned) && !errors.Is(err, guard.ErrStopped) {
+			r.log.Warnf("dcp: station identity: %v", err)
+		}
+		return
+	}
+	id = cloneIdentity(id)
+	r.ident.Store(&id)
+}
+
+// cloneIdentity returns a copy of id that shares no memory with it.
+func cloneIdentity(id Identity) Identity {
+	if id.DHCP != nil {
+		d := make([]DHCPParameter, len(id.DHCP))
+		for i, p := range id.DHCP {
+			d[i] = DHCPParameter{Code: p.Code, Data: append([]byte(nil), p.Data...)}
+		}
+		id.DHCP = d
+	}
+	id.Options = append([]BlockID(nil), id.Options...)
+	return id
 }
 
 // callbacks returns the counts of the application code the responder
@@ -240,8 +310,8 @@ func (r *Responder) callbacks() profinet.CallbackStats {
 const closeTimeout = time.Second
 
 // Close stops the responder. It is safe to call more than once and from
-// multiple goroutines. It does not wait for a Policy.Authorize or a Set
-// method of the Station still running: that callback is abandoned
+// multiple goroutines. It does not wait for a Policy.Authorize, a Set
+// method or an Identity call of the Station still running: that callback is abandoned
 // (counted in Stats().Callbacks until it returns) and what it returns is
 // discarded, so Close may be called from it. It waits at most one second
 // for the Policy.Audit calls and log entries still queued; past it, the
@@ -349,6 +419,9 @@ func (r *Responder) startSet(ctx context.Context, src ethernet.MAC, f *Frame) {
 			}
 			defer end()
 			resp := r.handleSet(ctx, src, cp)
+			// The answer follows the new identity: an Identify sent on
+			// it finds the name or address just set.
+			r.refreshIdentity()
 			end()
 			r.reply(ctx, src, resp)
 		})
@@ -438,7 +511,7 @@ func matches(id *Identity, filter []Block) bool {
 }
 
 func (r *Responder) handleIdentify(ctx context.Context, src ethernet.MAC, f *Frame) {
-	id := r.station.Identity()
+	id := r.identity()
 	id.MAC = r.mux.HardwareAddr()
 	if !matches(&id, f.Blocks) {
 		r.ignored.Add(1)
@@ -476,7 +549,7 @@ func (r *Responder) handleIdentify(ctx context.Context, src ethernet.MAC, f *Fra
 }
 
 func (r *Responder) handleGet(ctx context.Context, src ethernet.MAC, f *Frame) {
-	id := r.station.Identity()
+	id := r.identity()
 	id.MAC = r.mux.HardwareAddr()
 	resp := &Frame{FrameID: FrameIDGetSet, Service: ServiceGet, Type: TypeResponseSuccess, Xid: f.Xid}
 	for _, b := range f.Blocks {
@@ -732,5 +805,12 @@ func (r *Responder) send(ctx context.Context, dst ethernet.MAC, f *Frame, what s
 	}
 	if err := r.mux.Send(ctx, ethernet.Pad(b, 0)); err != nil && ctx.Err() == nil {
 		r.log.Warnf("dcp: send %s to %s: %v", what, dst, err)
+	}
+}
+
+func init() {
+	hook.DCPLiveIdentity = func(responder, identity any) {
+		f := identity.(func() Identity)
+		responder.(*Responder).live.Store(&f)
 	}
 }

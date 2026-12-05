@@ -1116,6 +1116,11 @@ func (e *RefusalError) Error() string
 ```go
 type Responder struct {
 
+	// ident is the snapshot of the station's identity that Identify, Get
+	// and Hello answer with; live, set by the device through
+	// hook.DCPLiveIdentity, is the library's own identity function, which
+	// does not block and is called instead.
+
 	// identifyLim and setLim are the policy's rate limits (nil: none);
 	// only the run goroutine uses them.
 
@@ -1156,7 +1161,15 @@ NewResponder starts answering DCP requests on mux.
 func (r *Responder) Close() error
 ```
 
-Close stops the responder. It is safe to call more than once and from multiple goroutines. It does not wait for a Policy.Authorize or a Set method of the Station still running: that callback is abandoned (counted in Stats().Callbacks until it returns) and what it returns is discarded, so Close may be called from it. It waits at most one second for the Policy.Audit calls and log entries still queued; past it, the call in progress is abandoned and the rest dropped, both counted.
+Close stops the responder. It is safe to call more than once and from multiple goroutines. It does not wait for a Policy.Authorize, a Set method or an Identity call of the Station still running: that callback is abandoned (counted in Stats().Callbacks until it returns) and what it returns is discarded, so Close may be called from it. It waits at most one second for the Policy.Audit calls and log entries still queued; past it, the call in progress is abandoned and the rest dropped, both counted.
+
+#### func (Responder) SetIdentity
+
+```go
+func (r *Responder) SetIdentity(id Identity)
+```
+
+SetIdentity replaces the identity the responder answers Identify, Get and Hello with (its MAC address is the port's, whatever id says). Call it when the station's identity changes other than by a DCP Set, after which the responder takes it again itself. It keeps a copy.
 
 #### func (Responder) StartHello
 
@@ -1216,6 +1229,10 @@ type ResponderStats struct {
 	RateLimited, Refused uint64
 	// Hello is the number of DCP Hello requests sent.
 	Hello uint64
+	// IdentityFailed counts the calls of Station.Identity after a Set
+	// that panicked, ended their goroutine or that Close stopped waiting
+	// for: the responder answers with the snapshot it had.
+	IdentityFailed uint64
 	// Callbacks counts the policy's decisions (Policy.Authorize) and the
 	// station's Set methods that run, and those the responder stopped
 	// waiting for when it closed; Callbacks.Observations counts the
@@ -1409,4 +1426,4 @@ type Station interface {
 }
 ```
 
-Station is what a [Responder](#type-responder) answers for: the device's identity and the effect of Set requests. An IO-Device implements it. Identity is called on the responder's goroutine, for each Identify and Get it answers, and must return at once. The Set methods (and SetGuard.RejectSets) are called on the responder's Set goroutine, one Set request at a time: the responder goes on answering Identify and Get while they run, and refuses another requester's Set with BlockErrorResource until the Set in progress is answered. Close stops waiting for a Set method still running: it is abandoned, counted in ResponderStats.Callbacks until it returns.
+Station is what a [Responder](#type-responder) answers for: the device's identity and the effect of Set requests. An IO-Device implements it. The responder answers Identify, Get and Hello from a snapshot of the identity, never by calling Identity on its goroutine: NewResponder takes the snapshot on the caller's goroutine, the Set goroutine takes it again after each Set request, and [Responder.SetIdentity](#func-responder-setidentity) replaces it when the identity changes otherwise. The Set methods (and SetGuard.RejectSets) are called on the responder's Set goroutine, one Set request at a time: the responder goes on answering Identify and Get while they run, and refuses another requester's Set with BlockErrorResource until the Set in progress is answered. Close stops waiting for a Set method still running: it is abandoned, counted in ResponderStats.Callbacks until it returns.

@@ -40,15 +40,12 @@ Application callbacks off the protocol goroutines, for policy 1.10
 `rt.Consumer.OnUpdate`, `alarm` `OnData` and `OnErr`) are delivered on
 goroutines of their own through bounded queues, dropped and counted when
 full, recovered and counted when they panic. A DCP Set runs on the
-responder's Set goroutine, the device saves its state outside its locks
+responder's Set goroutine, the responder answers Identify, Get and Hello
+from a snapshot of the station's identity, the device saves its state outside its locks
 with a bound, a modeled record write that returns after its AR ended is
 not stored, and an `l2.Matcher` runs in its subscription's `Recv`. The Go
 API is compatible (additions only); behaviours change (Breaking, below;
 [docs/upgrading.md](docs/upgrading.md)).
-
-Security advisories closed by this release: GHSA-vf77-gf4j-r3mq,
-GHSA-q9g6-pq8p-3gxj, GHSA-jvr3-5vf5-57p5, GHSA-pr38-2j54-f5v6,
-GHSA-wh99-6cmr-x383 and GHSA-rwx4-pp2h-w4vh.
 
 Policy 1.8 review of go-profinet: this release **closes PN-4, PN-5, PN-7,
 PN-8, PN-11 and PN-12**, and what stayed open of **PN-9** (components used
@@ -73,6 +70,9 @@ provider's lock.
 - **`l2.Selector`**, **`l2.FrameIDRange`**, **`l2.Mux.SubscribeSelector`**:
   a subscription selected by EtherType and FrameID range on the
   demultiplexer; **`l2.Subscription.MatcherFailed`**.
+- **`dcp.Responder.SetIdentity`** and **`dcp.ResponderStats.IdentityFailed`**:
+  the identity the responder answers with, and the calls of
+  `Station.Identity` after a Set that failed.
 - **`lldp.Agent.Notifications`**, **`mrp.Entity.Notifications`**,
   **`alarm.EndpointStats.Failed`** and **`.Abandoned`**,
   **`rt.ConsumerStats.Overrun`** and **`.Failed`**.
@@ -87,6 +87,12 @@ provider's lock.
   another requester's Set that arrives meanwhile is refused at once with
   "resource error", and `Audit` is delivered on the responder's
   observation goroutine.
+- **dcp**: the station's `Identity` was called on the responder's only
+  goroutine for each Identify and Get it answered: one that did not
+  return left every requester unanswered. The responder now answers
+  Identify, Get and Hello from a snapshot of the identity, taken by
+  `NewResponder`, again on the Set goroutine after each Set, and by
+  `SetIdentity`; the device answers with its own identity function.
 - **device**: `Config.Store` was called under the device's store lock with
   no deadline, from the DCP goroutine and the RPC workers. The device now
   saves one change at a time outside its locks, bounded by `StoreTimeout`;
@@ -146,6 +152,9 @@ Behaviour ([docs/upgrading.md](docs/upgrading.md)):
 - Observations and the controller's `OnState` and `OnAlarm` run after the
   event they report, on goroutines of their own, and are dropped (and
   counted) when their queue is full. `OnAlarm` runs after the AlarmAck.
+- `dcp`: an application's `Station.Identity` is called by `NewResponder`
+  and after each Set only; a station whose identity changes otherwise
+  calls `Responder.SetIdentity`.
 - A DCP Set that arrives while another requester's Set runs is refused
   with "resource error"; a change of the stored state that comes while
   another is saved is refused as busy.
@@ -182,7 +191,10 @@ own PRs.
   `TestNotifyKeepsTheNewest`.
 - `rpc`: `TestServerLoggerDoesNotStopTheReadLoop`; `dcp`:
   `TestResponderLoggerDoesNotStopIdentify`, `TestSetRetransmissionIgnored`,
-  `TestSetsInSequence`;
+  `TestSetsInSequence`, `TestBlockedIdentityDoesNotStallIdentify`,
+  `TestIdentitySnapshotFollowsSet`, `TestSetIdentity`,
+  `TestIdentityFailureKeepsSnapshot`, `TestIdentityAbandonedOnClose`,
+  `TestLiveIdentity`;
   `internal/logx`:
   `TestLoggerPanicKeepsTheProcess`, `TestLaneLoggerFailures`;
   `internal/guard`: the bounded queue.
@@ -197,10 +209,18 @@ own PRs.
   `TestNotificationStats`; `mrp`: `TestOnChangeDoesNotHoldTheRing`,
   `TestOnChangePanicIsContained`, `TestNotificationsCoalesceAndAbandon`,
   `TestNotificationFailuresCounted`, `TestNewReleasesOnSubscribeError`.
-- `e2e`: `TestChaosAlarmAckLoss` loses every third frame when it loses
-  both RTA ACK and DATA: losing every other one can lose every ACK of one
-  exchange while its DATA arrives, which no RTA implementation completes;
-  the frame order of v0.29.1 avoided it by chance.
+- `e2e`: `TestChaosAlarmAckLoss` counts the frames of RTA ACK and DATA
+  with a counter per class when it loses both (every third of each) and
+  checks that each impaired class lost frames: one counter shared by both
+  classes locks onto the alarm exchange (DATA, ACK, DATA, ACK), losing
+  every ACK of an exchange with every other frame, which no RTA
+  implementation completes, and only DATA with every third; the frame
+  order of v0.29.1 avoided it by chance.
+- `device`: the capture replays (`TestCaptureReplay*`) run in
+  `testing/synctest` bubbles with an in-memory UDP stack: their data hold
+  (96 ms) and answer windows ran on the wall clock, so a host that
+  stalled the recorded controller's 8 ms cycle for longer than the hold
+  aborted the AR.
 
 The tests of `device`, `controller`, `rpc`, `dcp`, `internal/logx` and
 the isolation tests of `l2`, `alarm`, `rt`, `lldp` and `mrp` do not pass

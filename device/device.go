@@ -28,6 +28,7 @@ import (
 	"github.com/otfabric/go-profinet/alarm"
 	"github.com/otfabric/go-profinet/dcp"
 	"github.com/otfabric/go-profinet/internal/guard"
+	"github.com/otfabric/go-profinet/internal/hook"
 	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/l2"
 	"github.com/otfabric/go-profinet/l2/bridge"
@@ -609,6 +610,10 @@ func (d *Device) start() error {
 	if err != nil {
 		return err
 	}
+	// The device's identity changes with its name, its address, its DHCP
+	// options and its neighbors: the responder asks the device's own
+	// function, which does not block, rather than a snapshot.
+	hook.DCPLiveIdentity(r, station{d}.Identity)
 	// Under mu: the RPC server already runs, and a Connect reads it.
 	d.mu.Lock()
 	d.dcpR = r

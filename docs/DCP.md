@@ -58,6 +58,14 @@ answers over the requested delay, answers Get with the requested blocks,
 applies Set blocks in order (with Control/Start and Control/Stop around
 them), and refuses other requesters for 3 s after a Get or Set.
 
+It answers Identify, Get and Hello from a snapshot of the station's
+identity and never calls application code on its receive goroutine: the
+snapshot is taken by `NewResponder`, again after each Set request (on the
+Set goroutine, like the Set methods; a panic keeps the snapshot and
+counts `ResponderStats.IdentityFailed`), and by `Responder.SetIdentity`,
+which a station calls when its identity changes otherwise. The IO-Device
+reports its current identity, neighbors' alias included.
+
 ## DHCP blocks
 
 DCP option 3 carries DHCP options: the suboption is the DHCP option code

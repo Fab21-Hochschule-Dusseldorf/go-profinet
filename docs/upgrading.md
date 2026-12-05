@@ -47,6 +47,18 @@ retries it as it retries a refusal inside another requester's
 transaction. A retransmission of the Set in progress is ignored: the
 Set's answer answers it.
 
+### DCP identity
+
+The responder answers Identify, Get and Hello from a snapshot of
+`Station.Identity`, not by calling it for each request. `NewResponder`
+takes the snapshot on the caller's goroutine, and the Set goroutine takes
+it again after each Set request, as it runs the Set methods (one that
+panics keeps the snapshot and is counted in `ResponderStats.IdentityFailed`).
+An application that implements `dcp.Station` itself and changes the
+identity other than through a DCP Set (its DHCP options, its role, its
+alias) calls `Responder.SetIdentity` with the new one. The IO-Device does
+this itself.
+
 ### Config.Store
 
 The device saves one change at a time, outside its locks; each call of the
