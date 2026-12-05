@@ -183,7 +183,7 @@ func (r *Responder) helloSequence(ctx context.Context, opts HelloOptions) {
 		case <-ctx.Done():
 			return
 		}
-		id := r.station.Identity()
+		id := r.identity()
 		if id.NameOfStation == "" || id.IP.IsZero() {
 			r.log.Debugf("dcp: no Hello: the station has no name or no IP address")
 			continue

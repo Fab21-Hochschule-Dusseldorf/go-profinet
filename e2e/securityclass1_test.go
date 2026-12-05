@@ -79,6 +79,9 @@ func TestSecurityClass1Parts(t *testing.T) {
 	if err := cli.Signal(ctx, mac); err != nil {
 		t.Fatalf("signal: %v", err)
 	}
+	// Audit runs on the responder's observation goroutine, after the
+	// answer went out.
+	eventually(t, 5*time.Second, "the audit event", func() bool { return audit.count(dcp.AuditRejectedByAR) == 1 })
 	if st, _ := cd.State(); audit.count(dcp.AuditRejectedByAR) != 1 || dev.StationName() != "dut" || st != controller.StateRunning {
 		t.Fatal("the refused Set changed something")
 	}

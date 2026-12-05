@@ -104,14 +104,18 @@ func TestAuthorizeRefusesEverySetBlock(t *testing.T) {
 		t.Fatalf("asked %d, want %d", asked.Load(), want)
 	}
 	denied := 0
+	<-r.audits.Drained()
 	for _, e := range audit.events() {
 		if e.Outcome != AuditDenied || e.Error != BlockErrorSetNotPossible {
 			t.Fatalf("audit %+v", e)
 		}
 		denied++
 	}
-	if denied != want || int(r.Stats().Refused) != want {
-		t.Fatalf("audited %d refused %d, want %d", denied, r.Stats().Refused, want)
+	// Each Set brings up to 40 events at once into a queue of 256: those
+	// that do not fit are dropped and counted, not lost unnoticed.
+	obs := r.Stats().Callbacks.Observations
+	if denied+int(obs.Dropped) != want || int(obs.Delivered) != denied || int(r.Stats().Refused) != want {
+		t.Fatalf("audited %d dropped %d refused %d, want %d", denied, obs.Dropped, r.Stats().Refused, want)
 	}
 	if id, err := c.GetIdentity(ctx, devMAC); err != nil || id.NameOfStation != "dev" {
 		t.Fatalf("get %+v %v", id, err)
@@ -223,7 +227,7 @@ func TestStationAndAuditFailures(t *testing.T) {
 				audits.Add(1)
 				f()
 			}
-			_, c, _ := newResponderClient(t, st, ResponderOptions{Policy: Policy{Audit: audit}})
+			r, c, _ := newResponderClient(t, st, ResponderOptions{Policy: Policy{Audit: audit}})
 			ctx := context.Background()
 			if err := c.SetName(ctx, devMAC, "new", true); !isBlockError(err, BlockErrorSetNotPossible) {
 				t.Fatalf("set: %v", err)
@@ -231,8 +235,10 @@ func TestStationAndAuditFailures(t *testing.T) {
 			if err := c.Signal(ctx, devMAC); err != nil {
 				t.Fatalf("signal after: %v", err)
 			}
-			if audits.Load() != 2 {
-				t.Fatalf("%d audits", audits.Load())
+			// Failed is counted once the call has failed, after it started.
+			waitFor(t, "2 audits failed", func() bool { return r.Stats().Callbacks.Observations.Failed == 2 })
+			if n := audits.Load(); n != 2 {
+				t.Fatalf("%d audits", n)
 			}
 		})
 	}
@@ -269,7 +275,8 @@ func TestCloseAbandonsAPolicyCallback(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("Close waits for the policy")
 			}
-			if s := r.Stats().Callbacks; s.Abandoned != 1 || s.AbandonedTotal != 1 {
+			s := r.Stats().Callbacks
+			if which == "Audit" && s.Observations.Abandoned != 1 || which == "Authorize" && (s.Abandoned != 1 || s.AbandonedTotal != 1) {
 				t.Fatalf("after Close %+v", s)
 			}
 			close(gate)

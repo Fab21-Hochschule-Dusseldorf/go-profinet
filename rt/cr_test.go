@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-profinet/ethernet"
+	"github.com/otfabric/go-profinet/internal/hook"
 	"github.com/otfabric/go-profinet/l2"
 	"github.com/otfabric/go-profinet/vnet"
 )
@@ -165,7 +166,9 @@ func TestConsumerHandle(t *testing.T) {
 		s    DataStatus
 	}
 	var updates []upd
-	c.OnUpdate(func(d []byte, s DataStatus) { updates = append(updates, upd{append([]byte(nil), d...), s}) })
+	// The library's own update function (the device's, the
+	// controller's) runs on the receiving goroutine, for every frame.
+	hook.RTInline(c, func(d []byte, s DataStatus) { updates = append(updates, upd{append([]byte(nil), d...), s}) })
 
 	// Nothing received yet.
 	ok := c.Read(func(d []byte, s DataStatus) {
@@ -279,11 +282,11 @@ func TestConsumerUpdateOutsideTheLock(t *testing.T) {
 }
 
 // TestConsumerHandleAllocs (C12): accepting a frame and handing its C_SDU
-// to onUpdate allocates nothing.
+// to the library's update function allocates nothing.
 func TestConsumerHandleAllocs(t *testing.T) {
 	c := NewConsumer(ConsumerConfig{FrameID: 0xC001, DataLength: MaxDataLength, Src: macA, Watchdog: time.Second})
 	var sum byte
-	c.OnUpdate(func(d []byte, _ DataStatus) { sum += d[0] })
+	hook.RTInline(c, func(d []byte, _ DataStatus) { sum += d[0] })
 	data := make([]byte, MaxDataLength)
 	frames := make([]*ethernet.Frame, 101)
 	for i := range frames {

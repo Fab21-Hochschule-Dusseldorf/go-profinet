@@ -15,6 +15,8 @@ import (
 
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/ethernet"
+	"github.com/otfabric/go-profinet/internal/guard"
+	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/l2"
 )
 
@@ -124,15 +126,17 @@ type AgentOptions struct {
 	MaxNeighbors int
 	// OnChange is called after the neighbor table changed: a frame
 	// arrived (new or refreshed information), a neighbor expired or left
-	// (TTL 0), or Clear was called. It runs on the agent's receiving
-	// goroutine and, when Neighbors, Latest or Clear found the change,
-	// on the goroutine that called them; calls may overlap. It is never
-	// called with the agent's lock held and must not block. It may call
-	// the agent's other methods; it must not call Close, which waits
-	// for the goroutine the callback runs on. A run-time failure in it is
-	// not recovered.
+	// (TTL 0), or Clear was called. It runs on a notification goroutine
+	// of the agent, one call at a time, which none of the agent's other
+	// goroutines waits for: changes made while it runs lead to one more
+	// call once it returns (they are coalesced). It is never called with
+	// the agent's lock held and may call the agent's methods, Close
+	// included. One that panics or ends its goroutine (runtime.Goexit)
+	// is counted (Notifications) and the next change is reported.
 	OnChange func()
-	Logger   profinet.Logger
+	// Logger receives diagnostics, on a goroutine of the agent through a
+	// bounded queue (profinet.Logger). nil logs nothing.
+	Logger profinet.Logger
 }
 
 // Agent sends LLDP frames periodically and keeps the neighbor table.
@@ -154,6 +158,10 @@ type Agent struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	once   sync.Once
+	// notes delivers OnChange (nil without one); lane the log entries
+	// when the agent owns it.
+	notes *guard.Queue[func()]
+	lane  *logx.Lane
 }
 
 // NewAgent starts an agent on mux.
@@ -167,18 +175,23 @@ func NewAgent(mux *l2.Mux, opts AgentOptions) (*Agent, error) {
 	if opts.MaxNeighbors <= 0 {
 		opts.MaxNeighbors = 16
 	}
-	if opts.Logger == nil {
-		opts.Logger = profinet.NopLogger()
-	}
 	if err := l2.JoinMulticast(mux.Port(), ethernet.LLDPMulticast); err != nil {
 		return nil, err
 	}
-	sub, err := mux.Subscribe(l2.MatchEtherType(ethernet.EtherTypeLLDP), 32)
+	sub, err := mux.SubscribeSelector(l2.Selector{EtherTypes: []ethernet.EtherType{ethernet.EtherTypeLLDP}}, 32)
 	if err != nil {
 		return nil, err
 	}
+	var lane *logx.Lane
+	lane, opts.Logger = logx.Owned(opts.Logger)
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &Agent{mux: mux, sub: sub, opts: opts, neighbors: map[string]*Neighbor{}, cancel: cancel}
+	a := &Agent{mux: mux, sub: sub, opts: opts, neighbors: map[string]*Neighbor{}, cancel: cancel, lane: lane}
+	if opts.OnChange != nil {
+		// One pending call at most: the changes made while OnChange runs
+		// are reported by one more call.
+		log := opts.Logger
+		a.notes = guard.NewFuncQueue(1, func(err error) { log.Warnf("lldp: OnChange: %v", err) })
+	}
 	a.wg.Add(1)
 	go a.recv(ctx)
 	if opts.Interval > 0 && opts.Local != nil {
@@ -211,16 +224,21 @@ func (a *Agent) expiry(ctx context.Context) {
 		n := a.expireLocked(time.Now())
 		a.mu.Unlock()
 		if n > 0 {
-			a.opts.OnChange()
+			a.changed()
 		}
 	}
 }
 
+// changed queues a call of OnChange, unless one is pending already.
 func (a *Agent) changed() {
-	if a.opts.OnChange != nil {
-		a.opts.OnChange()
+	if f := a.opts.OnChange; f != nil {
+		a.notes.Post(f)
 	}
 }
+
+// Notifications counts the OnChange calls: delivered, coalesced into a
+// pending one (Dropped), failed, and abandoned by Close.
+func (a *Agent) Notifications() profinet.ObservationStats { return a.notes.Stats() }
 
 // Clear forgets every neighbor, for example when the link went down.
 func (a *Agent) Clear() {
@@ -263,13 +281,18 @@ func (a *Agent) Latest() (Neighbor, bool) {
 }
 
 // Close stops the agent's periodic transmission and its reception. It is
-// safe to call more than once and from multiple goroutines. It must not
-// be called from OnChange: it waits for the agent's goroutines.
+// safe to call more than once and from multiple goroutines. It waits at
+// most one second for an OnChange call in progress or pending; past it,
+// the call is abandoned (counted in Notifications), so Close may be
+// called from OnChange.
 func (a *Agent) Close() {
 	a.once.Do(func() {
 		a.cancel()
 		a.sub.Close()
 		a.wg.Wait()
+		end := time.Now().Add(time.Second)
+		a.notes.Close(time.Until(end))
+		logx.CloseOwned(a.lane, time.Until(end))
 	})
 }
 

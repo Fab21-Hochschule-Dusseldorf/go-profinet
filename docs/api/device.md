@@ -229,9 +229,11 @@ type Config struct {
 	Authorize Authorizer
 	// Events receives the security-relevant facts of the device as typed
 	// events: each decision of Authorize, and each Connect it refused. It
-	// is called synchronously on the goroutine that observed the fact and
-	// must return at once; one that panics or ends its goroutine changes
-	// nothing. nil reports none.
+	// is called on the device's observation goroutine, one event at a time
+	// and in their order, through a bounded queue that no protocol
+	// goroutine waits for: an event that does not fit is dropped and
+	// counted in Stats().Callbacks.Observations, as is one whose call
+	// panics or ends its goroutine. nil reports none.
 	Events func(Event)
 	// IM holds the initial I&M1 to I&M4 records.
 	IM IMData
@@ -280,8 +282,16 @@ type Config struct {
 	// station name and IP suite of a permanent DCP Set, DHCP options and
 	// the I&M records (persist.go says what and when). At start its values
 	// replace StationName, IP, DHCP and IM. nil keeps everything in
-	// memory, as before.
+	// memory, as before. The device saves one change at a time, outside
+	// its locks: a change that comes while another is being saved is
+	// refused at once ("resource error" for a DCP Set, "resource busy"
+	// for a record write), and a failed save makes the device read the
+	// store back before the next change (Stats().Store).
 	Store store.Store
+	// StoreTimeout bounds each call of Store; the device stops waiting
+	// for one that takes longer (it is abandoned, and the save counts as
+	// failed). Zero means 5 s.
+	StoreTimeout time.Duration
 	// StoreKey is the device's key in Store; empty means
 	// DefaultStoreKey. Devices that share a Store need their own keys.
 	StoreKey string
@@ -293,14 +303,15 @@ type Config struct {
 	// through a bounded queue (profinet.Logger). nil logs nothing.
 	Logger profinet.Logger
 	// Metrics receives the AR state changes, connects, aborts, record
-	// requests and alarms of the device. nil collects nothing.
+	// requests and alarms of the device, on the device's observation
+	// goroutine as Events does. nil collects nothing.
 	Metrics profinet.Metrics
 	// CloseTimeout bounds how long Close waits for application code: for
-	// the Handler methods, decisions, Events, Metrics and Store calls
-	// still running when Close is called (the StateChanged reports of the
-	// ARs it ends included). Close then stops waiting for them: they are
-	// abandoned, counted in Stats().Callbacks until they return, and what
-	// they return is discarded. Zero means 5 s.
+	// the Handler methods, decisions and Store calls still running when
+	// Close is called and for the observations queued (the StateChanged
+	// reports of the ARs it ends included). Close then stops waiting for
+	// them: they are abandoned, counted in Stats().Callbacks until they
+	// return, and what they return is discarded. Zero means 5 s.
 	CloseTimeout time.Duration
 
 	// rpcTimeout, when a test set it, replaces the RPC server's
@@ -318,6 +329,9 @@ type Device struct {
 
 	// lane delivers the log entries to Config.Logger; nil without one.
 
+	// obs delivers the observations (Metrics, Events, StateChanged) on a
+	// goroutine of its own; nil when the application configured none.
+
 	// of the plugged submodules (model.APIs)
 
 	// mrpMu serializes MRP entity replacement and its stop.
@@ -327,9 +341,13 @@ type Device struct {
 
 	// snmpStart is when the SNMP agent started (sysUpTime 0).
 
-	// The persistent state (persist.go): storeMu serializes the saves,
-	// stored is what the store holds (savedRaw its encoding, when this
-	// device saved or loaded it), storeErr why it was not used.
+	// The persistent state (persist.go): storeMu guards it (held only
+	// briefly, never across a call of the store), stored is what the
+	// store holds (savedRaw its encoding, when this device saved or
+	// loaded it), storeErr why it was not used. storeSaving is the
+	// reservation of the change being saved, storeFenced is set while a
+	// failed save left the store uncertain, storeRunning counts the calls
+	// of the store still running (abandoned ones included).
 
 	// mu guards the station state and the ARs.
 
@@ -470,7 +488,7 @@ func (d *Device) Close() error
 
 Close aborts every AR and stops the device. It is safe to call more than once and from multiple goroutines; a call made while another is in progress returns at once, before that one has finished.
 
-Close waits for application code at most Config.CloseTimeout: the ARs are released and the callbacks still running (the StateChanged reports of the ARs it ends included) may finish within it. Then Close stops waiting: the callbacks still running are abandoned (Stats().Callbacks counts them until they return), and no callback starts any more. Close then stops the device's own goroutines, waits at most one second more for the Logger to take the log entries still queued, and returns; a callback it abandoned, and a Logger call still in progress, are the only code of the device that may still run, and what a callback returns changes nothing. Close may be called from a Handler method or another callback, and from a goroutine one started: it does not wait for the callback it is called from beyond the bound.
+Close waits for application code at most Config.CloseTimeout: the ARs are released and the callbacks still running (the StateChanged reports of the ARs it ends included) may finish within it. Then Close stops waiting: the callbacks still running are abandoned (Stats().Callbacks counts them until they return), and no callback starts any more. Close then stops the device's own goroutines, waits at most one second more for the observations and log entries still queued, and returns; a callback it abandoned, and an observation or Logger call still in progress (counted as abandoned), are the only code of the device that may still run, and what a callback returns changes nothing. Close may be called from a Handler method or another callback, and from a goroutine one started: it does not wait for the callback it is called from beyond the bound.
 
 #### func (Device) DHCP
 
@@ -671,10 +689,13 @@ type Handler interface {
 	// activity timeout of the AR).
 	PrmEnd(ctx context.Context, ar ARInfo) error
 
-	// StateChanged reports every state transition of an AR, one at a time
-	// and in the order the AR went through them. It may be called from a
-	// different goroutine than the one that caused the transition, and
-	// after that goroutine went on.
+	// StateChanged reports the state transitions of the ARs, one at a time
+	// and in the order the ARs went through them, on the device's
+	// observation goroutine after the goroutine that caused the transition
+	// went on. It shares a bounded queue with Metrics and Config.Events:
+	// a transition that does not fit is dropped and counted in
+	// Stats().Callbacks.Observations, so a gap is visible there; one that
+	// panics or ends its goroutine is counted as failed.
 	StateChanged(ar ARInfo, from, to ARState)
 
 	// AlarmAck reports the acknowledgement of an alarm by the controller.
@@ -696,7 +717,7 @@ type Handler interface {
 
 Handler receives what the device leaves to the application. Every method is called on a device goroutine and should return promptly. Embed [NopHandler](#type-nophandler) to implement only some of them.
 
-The goroutines: ReadRecord and WriteRecord run on the workers of the RPC server, several at a time for different controllers (at most 6 of its 8 workers serve requests that run application code, one of them per source address; further ones are refused at once with "resource busy" or CMRPC "out of memory", see Stats.Busy); PrmEnd on a goroutine of its own; StateChanged on the goroutine that reports the transitions of the AR; AlarmAck on the alarm goroutine of the AR; Signal, ResetToFactory, NameChanged and IPChanged on the goroutine of the DCP responder. A method may call the methods of the Device that read or set its data (SetInput, Output, ARs, ...), AbortAR, which only requests the abort, and Close, which stops waiting for the method it is called from after Config.CloseTimeout.
+The goroutines: ReadRecord and WriteRecord run on the workers of the RPC server, several at a time for different controllers (at most 6 of its 8 workers serve requests that run application code, one of them per source address; further ones are refused at once with "resource busy" or CMRPC "out of memory", see Stats.Busy); PrmEnd on a goroutine of its own; StateChanged on the device's observation goroutine, which no device goroutine waits for; AlarmAck on the alarm goroutine of the AR; Signal, ResetToFactory, NameChanged and IPChanged on the goroutine of the DCP responder. A method may call the methods of the Device that read or set its data (SetInput, Output, ARs, ...), AbortAR, which only requests the abort, and Close, which stops waiting for the method it is called from after Config.CloseTimeout.
 
 The device goroutine waits for a method until it returns, with three exceptions: when the AR's abort is admitted, the alarm goroutine stops waiting for AlarmAck and the PrmEnd goroutine for PrmEnd (as it does when PrmEnd's context ends); the RPC worker stops waiting for ReadRecord and WriteRecord when their context ends (the request's deadline, 30 s, or the controller's cancel) and answers "read error" or "write error"; and Close stops waiting for every method at its bound. Such a method is abandoned: it goes on running, counted in Stats().Callbacks until it returns, and what it returns is discarded (a WriteRecord abandoned that way may still store the data). No further call of the AR (or, after Close, of the device) starts. An abandoned ReadRecord or WriteRecord keeps its request's place among the 6 until it returns.
 
@@ -1007,16 +1028,41 @@ type Stats struct {
 	Callbacks profinet.CallbackStats
 	// Busy counts the RPC requests refused at once because every
 	// reservation for application code was taken. When the application
-	// configured a Handler, Authorize, Events, Store or Metrics, at most 6
+	// configured a Handler, Authorize or Store, at most 6
 	// of the RPC server's 8 workers serve a Connect, Control, Read or
 	// Write at a time, one source (an IPv4 address or an IPv6 /64) one of
 	// them, and a reservation is held until the request's callbacks
 	// return, abandoned ones included; a Release is always served.
 	Busy uint64
+	// Store counts the saves of Config.Store.
+	Store StoreStats
 }
 ```
 
 Stats are the counters of a device ([Device.Stats](#func-device-stats)): what it received that it did not use, and what it refused. They are aggregate: none identifies one operation.
+
+### type StoreStats
+
+```go
+type StoreStats struct {
+	// Saved counts the saves that succeeded, Failed those that failed,
+	// timed out, panicked or ended their goroutine.
+	Saved, Failed uint64
+	// Busy counts the changes refused at once because another change was
+	// being saved, or a save whose outcome is unknown still ran.
+	Busy uint64
+	// Reconciled counts the times the device read the store back after
+	// a failed save and brought it to the state it runs with.
+	Reconciled uint64
+	// Uncertain is set while the outcome of a failed save is unknown:
+	// the store may hold the refused change. The next change first reads
+	// the store back, once no save runs any more, and restores the state
+	// the device runs with; until that succeeds, changes are refused.
+	Uncertain bool
+}
+```
+
+StoreStats are the counters of a device's Config.Store.
 
 ### type SubmoduleRef
 

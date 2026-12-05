@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-profinet/ethernet"
+	"github.com/otfabric/go-profinet/internal/hook"
 	"github.com/otfabric/go-profinet/l2"
 )
 
@@ -25,11 +26,15 @@ type ProviderConfig struct {
 	// CounterStep is SendClockFactor × ReductionRatio: the cycle counter
 	// advances by it with every frame.
 	CounterStep uint16
-	// Send transmits a frame; it must not retain the buffer.
+	// Send transmits a frame; it must not retain the buffer. It is called
+	// by Tick without the provider's lock.
 	Send func(ctx context.Context, frame []byte) error
-	// Fill, when set, is called with the C_SDU before every frame, under
-	// the provider's lock, to bring it up to date. It must not block or
-	// retain the slice.
+	// Fill, when set, is called by Tick before every frame, without the
+	// provider's lock, with a copy of the C_SDU to bring up to date; what
+	// it leaves in the slice is sent and becomes the C_SDU (an Update made
+	// while it runs is replaced). It must not retain the slice. Update,
+	// SetDataStatus and the provider's other methods never wait for Fill
+	// or Send; only the next Tick does.
 	Fill func(cSDU []byte)
 }
 
@@ -43,6 +48,11 @@ type ProviderStats struct {
 // encodes into a preallocated buffer and does not allocate.
 type Provider struct {
 	cfg ProviderConfig
+
+	// tick serializes Tick, which calls Fill and Send without mu; cur is
+	// its copy of the C_SDU and frame its buffer (tick held).
+	tick sync.Mutex
+	cur  []byte
 
 	mu      sync.Mutex
 	data    []byte
@@ -59,6 +69,7 @@ func NewProvider(cfg ProviderConfig) *Provider {
 	return &Provider{
 		cfg:    cfg,
 		data:   make([]byte, cfg.DataLength),
+		cur:    make([]byte, cfg.DataLength),
 		status: DefaultDataStatus,
 		frame:  make([]byte, 0, ethernet.HeaderLen+ethernet.VLANTagLen+2+int(cfg.DataLength)+TrailerLen+ethernet.MinFrameLen),
 	}
@@ -96,17 +107,25 @@ func (p *Provider) SetDestination(dst ethernet.MAC) {
 	p.mu.Unlock()
 }
 
-// Tick sends one frame.
+// Tick sends one frame. It calls Fill and Send without the provider's
+// lock.
 func (p *Provider) Tick(ctx context.Context) {
+	p.tick.Lock()
+	defer p.tick.Unlock()
 	p.mu.Lock()
 	p.counter += p.cfg.CounterStep
-	if p.cfg.Fill != nil {
-		p.cfg.Fill(p.data)
-	}
-	f := Frame{FrameID: p.cfg.FrameID, Data: p.data, CycleCounter: p.counter, DataStatus: p.status}
-	p.frame = AppendEthernet(p.frame[:0], p.cfg.Dst, p.cfg.Src, p.cfg.VLAN, &f)
-	err := p.cfg.Send(ctx, p.frame)
+	copy(p.cur, p.data)
+	f := Frame{FrameID: p.cfg.FrameID, Data: p.cur, CycleCounter: p.counter, DataStatus: p.status}
+	dst := p.cfg.Dst
 	p.mu.Unlock()
+	if p.cfg.Fill != nil {
+		p.cfg.Fill(p.cur)
+		p.mu.Lock()
+		copy(p.data, p.cur)
+		p.mu.Unlock()
+	}
+	p.frame = AppendEthernet(p.frame[:0], dst, p.cfg.Src, p.cfg.VLAN, &f)
+	err := p.cfg.Send(ctx, p.frame)
 	if err != nil {
 		p.errs.Add(1)
 		return
@@ -150,6 +169,10 @@ type ConsumerStats struct {
 	Expired uint64
 	// LastCounter is the cycle counter of the last accepted frame.
 	LastCounter uint16
+	// Overrun counts the C_SDUs OnUpdate did not get because a newer one
+	// arrived before it took them; Failed the OnUpdate calls that
+	// panicked or ended their goroutine.
+	Overrun, Failed uint64
 }
 
 // Consumer receives the cyclic frames of one IOCR, keeps the newest C_SDU
@@ -162,33 +185,64 @@ type Consumer struct {
 	hmu     sync.Mutex
 	scratch []byte
 
-	mu       sync.Mutex
-	data     []byte
-	status   DataStatus
-	counter  uint16
-	have     bool
-	armed    bool
-	lastRx   time.Time
-	expired  bool
-	onUpdate func(cSDU []byte, s DataStatus)
+	mu      sync.Mutex
+	data    []byte
+	status  DataStatus
+	counter uint16
+	have    bool
+	armed   bool
+	lastRx  time.Time
+	expired bool
+	// inline is the library's own update function (hook.RTInline), run
+	// on the receiving goroutine.
+	inline func(cSDU []byte, s DataStatus)
+	// onUpdate is the application's, run on the consumer's delivery
+	// goroutine: box holds the newest C_SDU not yet delivered (boxFull)
+	// and its status, delivering is set while a delivery goroutine runs
+	// (all guarded by bmu).
+	onUpdate   func(cSDU []byte, s DataStatus)
+	bmu        sync.Mutex
+	box        []byte
+	boxStatus  DataStatus
+	boxFull    bool
+	delivering bool
+	// out is the delivery goroutine's copy for onUpdate.
+	out []byte
 
 	received, stale, malformed, wrongSrc, expiries atomic.Uint64
+	overrun, failed                                atomic.Uint64
+}
+
+func init() {
+	hook.RTInline = func(consumer, fn any) {
+		c := consumer.(*Consumer)
+		f := fn.(func([]byte, DataStatus))
+		c.mu.Lock()
+		c.inline = f
+		c.mu.Unlock()
+	}
 }
 
 // NewConsumer returns a consumer. Its startup grace starts now; the data
 // hold watchdog with the first frame.
 func NewConsumer(cfg ConsumerConfig) *Consumer {
-	return &Consumer{cfg: cfg, data: make([]byte, cfg.DataLength), scratch: make([]byte, cfg.DataLength), lastRx: time.Now()}
+	return &Consumer{cfg: cfg, data: make([]byte, cfg.DataLength), scratch: make([]byte, cfg.DataLength), lastRx: time.Now(),
+		box: make([]byte, cfg.DataLength), out: make([]byte, cfg.DataLength)}
 }
 
 // FrameID returns the FrameID the consumer receives.
 func (c *Consumer) FrameID() uint16 { return c.cfg.FrameID }
 
-// OnUpdate registers a function called, on the receiving goroutine, with
-// every accepted C_SDU and its DataStatus, one call at a time, in the
-// order of the frames. It is called without the consumer's lock, with a
-// copy that is valid until it returns: it may call the consumer's other
-// methods, and it must not block or retain the slice.
+// OnUpdate registers a function called with the accepted C_SDUs and their
+// DataStatus, one call at a time and in the order of the frames, on a
+// delivery goroutine of the consumer that the receiving goroutine (which
+// serves every consumer of a Dispatcher) never waits for. When frames
+// arrive faster than fn returns, it gets the newest C_SDU and the ones it
+// missed are counted (ConsumerStats.Overrun). It is called without the
+// consumer's lock, with a copy that is valid until it returns: it may
+// call the consumer's other methods, and it must not retain the slice.
+// One that panics or ends its goroutine (runtime.Goexit) is counted
+// (ConsumerStats.Failed) and the next C_SDU is delivered.
 func (c *Consumer) OnUpdate(fn func(cSDU []byte, s DataStatus)) {
 	c.mu.Lock()
 	c.onUpdate = fn
@@ -206,32 +260,92 @@ func (c *Consumer) SetSource(src ethernet.MAC) {
 func (c *Consumer) Handle(f *ethernet.Frame, now time.Time) {
 	c.hmu.Lock()
 	defer c.hmu.Unlock()
-	fn, st, ok := c.accept(f, now)
-	if ok && fn != nil {
+	inline, app, st, ok := c.accept(f, now)
+	if !ok {
+		return
+	}
+	if inline != nil {
 		// Without the lock: the watchdog's Check, which the scheduler
-		// calls, never waits for onUpdate.
-		fn(c.scratch, st)
+		// calls, never waits for it.
+		inline(c.scratch, st)
+	}
+	if app != nil {
+		c.post(app, st)
 	}
 }
 
+// post hands the scratch C_SDU to the delivery goroutine, starting one
+// when none runs; c.hmu held. It never waits for onUpdate.
+func (c *Consumer) post(fn func([]byte, DataStatus), st DataStatus) {
+	c.bmu.Lock()
+	if c.boxFull {
+		c.overrun.Add(1)
+	}
+	copy(c.box, c.scratch)
+	c.boxStatus, c.boxFull = st, true
+	start := !c.delivering
+	c.delivering = true
+	c.bmu.Unlock()
+	if start {
+		go c.deliver(fn)
+	}
+}
+
+// deliver calls fn with the C_SDUs posted until none is left. A call that
+// ends the goroutine (runtime.Goexit) is counted, and a new goroutine
+// goes on.
+func (c *Consumer) deliver(fn func([]byte, DataStatus)) {
+	clean := false
+	defer func() {
+		if !clean {
+			c.failed.Add(1)
+			go c.deliver(fn)
+		}
+	}()
+	for {
+		c.bmu.Lock()
+		if !c.boxFull {
+			c.delivering = false
+			c.bmu.Unlock()
+			clean = true
+			return
+		}
+		copy(c.out, c.box)
+		st := c.boxStatus
+		c.boxFull = false
+		c.bmu.Unlock()
+		c.call(fn, st)
+	}
+}
+
+// call runs fn with the delivery copy; one that panics is counted.
+func (c *Consumer) call(fn func([]byte, DataStatus), st DataStatus) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.failed.Add(1)
+		}
+	}()
+	fn(c.out, st)
+}
+
 // accept takes the frame under the consumer's lock and, when it is
-// accepted, copies the C_SDU into the scratch buffer for onUpdate; c.hmu
-// held.
-func (c *Consumer) accept(f *ethernet.Frame, now time.Time) (func([]byte, DataStatus), DataStatus, bool) {
+// accepted, copies the C_SDU into the scratch buffer for the update
+// functions; c.hmu held.
+func (c *Consumer) accept(f *ethernet.Frame, now time.Time) (inline, app func([]byte, DataStatus), st DataStatus, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.cfg.Src.IsZero() && f.Src != c.cfg.Src {
 		c.wrongSrc.Add(1)
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
 	fr, err := Decode(f.Payload, int(c.cfg.DataLength))
 	if err != nil || fr.FrameID != c.cfg.FrameID {
 		c.malformed.Add(1)
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
 	if c.have && !CounterNewer(fr.CycleCounter, c.counter) {
 		c.stale.Add(1)
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
 	if fr.DataStatus&IgnoreDataStatus == 0 {
 		copy(c.data, fr.Data)
@@ -242,10 +356,10 @@ func (c *Consumer) accept(f *ethernet.Frame, now time.Time) (func([]byte, DataSt
 	c.lastRx = now
 	c.expired = false
 	c.received.Add(1)
-	if c.onUpdate != nil {
+	if c.onUpdate != nil || c.inline != nil {
 		copy(c.scratch, c.data)
 	}
-	return c.onUpdate, c.status, true
+	return c.inline, c.onUpdate, c.status, true
 }
 
 // Check reports whether the watchdog expired at now. It returns true once
@@ -298,6 +412,8 @@ func (c *Consumer) Stats() ConsumerStats {
 		WrongSource: c.wrongSrc.Load(),
 		Expired:     c.expiries.Load(),
 		LastCounter: last,
+		Overrun:     c.overrun.Load(),
+		Failed:      c.failed.Load(),
 	}
 }
 
@@ -318,7 +434,7 @@ type Dispatcher struct {
 
 // NewDispatcher starts dispatching cyclic frames received on mux.
 func NewDispatcher(mux *l2.Mux) (*Dispatcher, error) {
-	sub, err := mux.Subscribe(l2.MatchFrameIDs(0x0100, 0xFBFF), 1024)
+	sub, err := mux.SubscribeSelector(l2.Selector{FrameIDs: []l2.FrameIDRange{{First: 0x0100, Last: 0xFBFF}}}, 1024)
 	if err != nil {
 		return nil, err
 	}

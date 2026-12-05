@@ -116,6 +116,8 @@ type Agent struct {
 	// communities are the digests of the communities accepted; none
 	// drops every request.
 
+	// lane delivers the log entries when the agent owns it.
+
 	// lim guards the token bucket.
 
 }

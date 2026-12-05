@@ -28,6 +28,7 @@ import (
 	"github.com/otfabric/go-profinet/alarm"
 	"github.com/otfabric/go-profinet/dcp"
 	"github.com/otfabric/go-profinet/internal/guard"
+	"github.com/otfabric/go-profinet/internal/hook"
 	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/l2"
 	"github.com/otfabric/go-profinet/l2/bridge"
@@ -108,9 +109,11 @@ type Config struct {
 	Authorize Authorizer
 	// Events receives the security-relevant facts of the device as typed
 	// events: each decision of Authorize, and each Connect it refused. It
-	// is called synchronously on the goroutine that observed the fact and
-	// must return at once; one that panics or ends its goroutine changes
-	// nothing. nil reports none.
+	// is called on the device's observation goroutine, one event at a time
+	// and in their order, through a bounded queue that no protocol
+	// goroutine waits for: an event that does not fit is dropped and
+	// counted in Stats().Callbacks.Observations, as is one whose call
+	// panics or ends its goroutine. nil reports none.
 	Events func(Event)
 	// IM holds the initial I&M1 to I&M4 records.
 	IM IMData
@@ -159,8 +162,16 @@ type Config struct {
 	// station name and IP suite of a permanent DCP Set, DHCP options and
 	// the I&M records (persist.go says what and when). At start its values
 	// replace StationName, IP, DHCP and IM. nil keeps everything in
-	// memory, as before.
+	// memory, as before. The device saves one change at a time, outside
+	// its locks: a change that comes while another is being saved is
+	// refused at once ("resource error" for a DCP Set, "resource busy"
+	// for a record write), and a failed save makes the device read the
+	// store back before the next change (Stats().Store).
 	Store store.Store
+	// StoreTimeout bounds each call of Store; the device stops waiting
+	// for one that takes longer (it is abandoned, and the save counts as
+	// failed). Zero means 5 s.
+	StoreTimeout time.Duration
 	// StoreKey is the device's key in Store; empty means
 	// DefaultStoreKey. Devices that share a Store need their own keys.
 	StoreKey string
@@ -172,14 +183,15 @@ type Config struct {
 	// through a bounded queue (profinet.Logger). nil logs nothing.
 	Logger profinet.Logger
 	// Metrics receives the AR state changes, connects, aborts, record
-	// requests and alarms of the device. nil collects nothing.
+	// requests and alarms of the device, on the device's observation
+	// goroutine as Events does. nil collects nothing.
 	Metrics profinet.Metrics
 	// CloseTimeout bounds how long Close waits for application code: for
-	// the Handler methods, decisions, Events, Metrics and Store calls
-	// still running when Close is called (the StateChanged reports of the
-	// ARs it ends included). Close then stops waiting for them: they are
-	// abandoned, counted in Stats().Callbacks until they return, and what
-	// they return is discarded. Zero means 5 s.
+	// the Handler methods, decisions and Store calls still running when
+	// Close is called and for the observations queued (the StateChanged
+	// reports of the ARs it ends included). Close then stops waiting for
+	// them: they are abandoned, counted in Stats().Callbacks until they
+	// return, and what they return is discarded. Zero means 5 s.
 	CloseTimeout time.Duration
 
 	// rpcTimeout, when a test set it, replaces the RPC server's
@@ -191,7 +203,7 @@ type Config struct {
 // request can run on its worker.
 func (d *Device) needsBudget() bool {
 	c := &d.cfg
-	return c.Handler != nil || c.Authorize != nil || c.Events != nil || c.Store != nil || c.Metrics != nil
+	return c.Handler != nil || c.Authorize != nil || c.Store != nil
 }
 
 // rpcWorkers is the number of the RPC server's workers, and appWorkers the
@@ -222,7 +234,10 @@ type Device struct {
 	cfg Config
 	log profinet.Logger
 	// lane delivers the log entries to Config.Logger; nil without one.
-	lane    *logx.Lane
+	lane *logx.Lane
+	// obs delivers the observations (Metrics, Events, StateChanged) on a
+	// goroutine of its own; nil when the application configured none.
+	obs     *guard.Queue[func()]
 	met     profinet.Metrics
 	model   *model.Device
 	apis    []uint32 // of the plugged submodules (model.APIs)
@@ -246,14 +261,22 @@ type Device struct {
 	snmpAdj *storedSNMP
 	// snmpStart is when the SNMP agent started (sysUpTime 0).
 	snmpStart time.Time
-	// The persistent state (persist.go): storeMu serializes the saves,
-	// stored is what the store holds (savedRaw its encoding, when this
-	// device saved or loaded it), storeErr why it was not used.
-	storeKey string
-	storeMu  sync.Mutex
-	stored   persisted
-	savedRaw []byte
-	storeErr error
+	// The persistent state (persist.go): storeMu guards it (held only
+	// briefly, never across a call of the store), stored is what the
+	// store holds (savedRaw its encoding, when this device saved or
+	// loaded it), storeErr why it was not used. storeSaving is the
+	// reservation of the change being saved, storeFenced is set while a
+	// failed save left the store uncertain, storeRunning counts the calls
+	// of the store still running (abandoned ones included).
+	storeKey     string
+	storeMu      sync.Mutex
+	stored       persisted
+	savedRaw     []byte
+	storeErr     error
+	storeSaving  bool
+	storeFenced  bool
+	storeRunning int
+	storeStats   StoreStats
 
 	// mu guards the station state and the ARs.
 	mu   sync.Mutex
@@ -432,6 +455,9 @@ func New(cfg Config) (*Device, error) {
 	if cfg.CloseTimeout <= 0 {
 		cfg.CloseTimeout = 5 * time.Second
 	}
+	if cfg.StoreTimeout <= 0 {
+		cfg.StoreTimeout = defaultStoreTimeout
+	}
 	log := cfg.Logger
 	var lane *logx.Lane
 	if log == nil || log == profinet.NopLogger() {
@@ -451,9 +477,15 @@ func New(cfg Config) (*Device, error) {
 	if cfg.Handler != nil {
 		h = guardedHandler{cfg.Handler, log, x}
 	}
+	// The observations reach the application on a goroutine of their own,
+	// through a bounded queue: no device goroutine waits for them.
+	var obs *guard.Queue[func()]
+	if cfg.Handler != nil || cfg.Metrics != nil || cfg.Events != nil {
+		obs = guard.NewFuncQueue(0, func(err error) { log.Warnf("device: observation: %v", err) })
+	}
 	var met profinet.Metrics = profinet.NopMetrics{}
 	if cfg.Metrics != nil {
-		met = guard.Metrics(cfg.Metrics, log, "device", x, nil)
+		met = guard.ObserveMetrics(cfg.Metrics, obs)
 	}
 	cfg.ApplyIP = guardApplyIP(x, cfg.ApplyIP)
 	cfg.SetDHCP = guardSetDHCP(x, cfg.SetDHCP)
@@ -463,6 +495,7 @@ func New(cfg Config) (*Device, error) {
 		rpcPort:    rpcPort,
 		log:        log,
 		lane:       lane,
+		obs:        obs,
 		met:        met,
 		model:      cfg.Model,
 		apis:       cfg.Model.APIs(),
@@ -577,6 +610,10 @@ func (d *Device) start() error {
 	if err != nil {
 		return err
 	}
+	// The device's identity changes with its name, its address, its DHCP
+	// options and its neighbors: the responder asks the device's own
+	// function, which does not block, rather than a snapshot.
+	hook.DCPLiveIdentity(r, station{d}.Identity)
 	// Under mu: the RPC server already runs, and a Connect reads it.
 	d.mu.Lock()
 	d.dcpR = r
@@ -624,10 +661,10 @@ func (d *Device) startHello() {
 // waiting: the callbacks still running are abandoned (Stats().Callbacks
 // counts them until they return), and no callback starts any more. Close
 // then stops the device's own goroutines, waits at most one second more
-// for the Logger to take the log entries still queued, and returns; a
-// callback it abandoned, and a Logger call still in progress, are the only
-// code of the device that may still run, and what a callback returns
-// changes nothing. Close may be called from a Handler
+// for the observations and log entries still queued, and returns; a
+// callback it abandoned, and an observation or Logger call still in
+// progress (counted as abandoned), are the only code of the device that
+// may still run, and what a callback returns changes nothing. Close may be called from a Handler
 // method or another callback, and from a goroutine one started: it does
 // not wait for the callback it is called from beyond the bound.
 func (d *Device) Close() error {
@@ -671,6 +708,13 @@ func (d *Device) Close() error {
 		select {
 		case <-d.exec.Quiet():
 		case <-bound.C:
+			inTime = false
+		}
+	}
+	if inTime {
+		select {
+		case <-d.obs.Drained():
+		case <-bound.C:
 		}
 	}
 	bound.Stop()
@@ -711,15 +755,17 @@ func (d *Device) Close() error {
 	return nil
 }
 
-// laneCloseTimeout is how long Close waits for the Logger to take the
-// entries still queued.
+// laneCloseTimeout is how long Close waits for the Logger and the
+// observations to take the entries still queued.
 const laneCloseTimeout = time.Second
 
-// closeLane delivers the log entries queued, waiting for the Logger at most
-// laneCloseTimeout.
+// closeLane delivers the observations and log entries queued, waiting
+// for them at most laneCloseTimeout.
 func (d *Device) closeLane() {
+	end := time.Now().Add(laneCloseTimeout)
+	d.obs.Close(time.Until(end))
 	if d.lane != nil {
-		d.lane.Close(laneCloseTimeout)
+		d.lane.Close(time.Until(end))
 	}
 }
 

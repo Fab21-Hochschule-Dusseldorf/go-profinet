@@ -92,11 +92,13 @@ func TestDCPReadOnly(t *testing.T) {
 	if st, err := cd.State(); st != controller.StateRunning || cd.ARUUID() != ar {
 		t.Fatalf("AR after the refused Sets: %s %v", st, err)
 	}
-	if n := audit.count(dcp.AuditReadOnly); n != 3 {
-		t.Fatalf("%d read-only audit events", n)
-	}
-	if n := audit.count(dcp.AuditApplied); n != 1 {
-		t.Fatalf("%d applied audit events (Signal)", n)
+	// Audit runs on the responder's observation goroutine, after the
+	// answer went out.
+	eventually(t, 5*time.Second, "the audit events", func() bool {
+		return audit.count(dcp.AuditReadOnly) == 3 && audit.count(dcp.AuditApplied) == 1
+	})
+	if r, a := audit.count(dcp.AuditReadOnly), audit.count(dcp.AuditApplied); r != 3 || a != 1 {
+		t.Fatalf("%d read-only and %d applied audit events (Signal)", r, a)
 	}
 }
 

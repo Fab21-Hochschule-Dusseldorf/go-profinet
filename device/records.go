@@ -272,10 +272,7 @@ func (d *Device) writeRecordData(ctx context.Context, a *ar, q pnio.WriteReq, da
 		if err := d.handler.WriteRecord(ctx, req, data); err != nil {
 			return err
 		}
-		d.mu.Lock()
-		d.records[recKey{q.Slot, q.Subslot, q.Index}] = append([]byte(nil), data...)
-		d.mu.Unlock()
-		return nil
+		return d.storeRecord(ctx, a, q, data)
 	}
 	return d.handler.WriteRecord(ctx, req, data)
 }
@@ -524,4 +521,30 @@ func (d *Device) recordInput(a *ar, q pnio.ReadReq) ([]byte, error) {
 	b = binary.BigEndian.AppendUint16(b, dl)
 	b = append(b, data...)
 	return b, nil
+}
+
+// storeRecord keeps the value of a modeled record once the Handler
+// accepted it, unless the write no longer counts: its request ended, its
+// AR's abort was admitted or the AR left the device, the AR lost the
+// submodule to another, or the device closed while the Handler ran. The
+// write is then answered with "state conflict" and changes nothing that
+// any AR reads. The check and the store are one step under d.mu, so a
+// write either takes effect before the AR's end or not at all.
+func (d *Device) storeRecord(ctx context.Context, a *ar, q pnio.WriteReq, data []byte) error {
+	owned := a.typ == pnio.ARTypeIOSAR
+	if !owned {
+		o := d.ownerOf(q.Slot, q.Subslot)
+		owned = o == nil || owns(o, a)
+	}
+	d.mu.Lock()
+	live := owned && ctx.Err() == nil && !a.ended.Load() && !d.closed && d.ars[a.uuid] == a
+	if live {
+		d.records[recKey{q.Slot, q.Subslot, q.Index}] = append([]byte(nil), data...)
+	}
+	d.mu.Unlock()
+	if !live {
+		d.log.Infof("device: AR %s: write of record %d/%d %s ended before the Handler returned; not stored", a.uuid, q.Slot, q.Subslot, q.Index)
+		return rwErr(pnio.RWStateConflict)
+	}
+	return nil
 }

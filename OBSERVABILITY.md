@@ -78,18 +78,31 @@ delivered. An entry that does not fit is dropped, and
 the Logger receives "log: N entries dropped" before the next entry it
 gets. `Close` waits at most one second for the Logger to take the entries
 still queued; past that they are dropped, and a Logger call in progress
-ends on the queue's goroutine. Components used on their own (`rpc`,
-`dcp`, `alarm`, `mrp`, `snmp`, `lldp`) call their Logger on the calling
-goroutine.
+ends on the queue's goroutine. Components used on their own
+(`rpc.Server`, `rpc.Client`, `dcp.Responder`, `dcp.Client`, `lldp.Agent`,
+`mrp.Entity`, `snmp.Agent`, `l2/bridge.Bridge`) deliver their entries the
+same way, through a queue of their own (since v0.30.0); given the Logger
+of a device or a controller, they share its queue. A Logger call that
+panics or ends its goroutine (`runtime.Goexit`) is counted and the next
+entry is delivered: `Callbacks.Log` (`profinet.ObservationStats`) of a
+device, a controller and a DCP responder counts the entries delivered,
+dropped, failed and abandoned.
 
 ## Metrics
 
 `controller.Config.Metrics` and `device.Config.Metrics` take a
 `profinet.Metrics`; embed `profinet.NopMetrics` and implement the callbacks
-you need. They run synchronously on the protocol path and must not block.
-A configured Metrics runs on a goroutine of its own while the protocol
-goroutine waits for it: a method that panics or calls `runtime.Goexit` is
-logged and changes nothing the library does.
+you need. Since v0.30.0 they run on the component's observation goroutine,
+one call at a time and in the order of the events, through a bounded queue
+(256) that no protocol goroutine waits for: a method that blocks delays only
+the observations after it, and changes no answer, acknowledgement or
+transition. An observation that does not fit is dropped and counted, so a
+gap is visible even while a method blocks; a method that panics or calls
+`runtime.Goexit` is counted as failed. `Callbacks.Observations`
+(`profinet.ObservationStats`: `Delivered`, `Dropped`, `Failed`,
+`Abandoned`) of `device.Device.Stats()` and `controller.Controller.Callbacks()`
+counts them; a device shares the queue with `Config.Events` and
+`Handler.StateChanged`.
 
 | Callback | Controller | Device |
 |----------|------------|--------|
@@ -109,50 +122,60 @@ keeps Prometheus-style counters this way.
 
 | Component | Method | Counters |
 |-----------|--------|----------|
-| `l2.Mux` | `Stats()` | `Received`, `Malformed`, `Unclaimed` (no subscription matched), `Overflow` (a subscription's queue was full), `Sent` |
+| `l2.Mux` | `Stats()` | `Received`, `Malformed`, `Unclaimed` (no subscription selected the frame; a subscription with a `Matcher` takes every frame and decides in its `Recv`), `Overflow` (a subscription's queue was full), `Sent` |
+| `l2.Subscription` | `MatcherFailed()` | the frames skipped because the subscription's `Matcher` panicked |
 | `dcp.Client` | `Malformed()` | DCP frames that did not decode |
-| `dcp.Responder` | `Stats()` | `Identify`, `Get`, `Set`, `Malformed`, `Ignored` (not for this station), `RateLimited`, `Refused` (Set blocks refused, including those answered with "resource error" during another requester's transaction), `Callbacks` (`Policy.Authorize` and `Policy.Audit` running, and those `Close` abandoned) |
-| `lldp.Agent` | `Sent()`, `Malformed()` | LLDP frames sent, frames that did not decode |
+| `dcp.Responder` | `Stats()` | `Identify`, `Get`, `Set`, `Malformed`, `Ignored` (not for this station), `RateLimited`, `Refused` (Set blocks refused, including those answered with "resource error" during another requester's transaction), `Callbacks` (`Policy.Authorize` running, and those `Close` abandoned; `Observations`: the `Policy.Audit` events delivered, dropped, failed and abandoned; `Log`) |
+| `lldp.Agent` | `Sent()`, `Malformed()`, `Notifications()` | LLDP frames sent, frames that did not decode, the `OnChange` calls (delivered, coalesced as dropped, failed, abandoned) |
 | `rpc.Client` | `Malformed()`, `Foreign()` | packets that did not decode, packets for a call from another host than the called one (dropped) |
 | `rpc.Server` | `Stats()` | `Requests`, `Retransmits` (answered from the response cache), `Malformed`, `Rejected`, `Busy` (rejected with `StatusServerTooBusy`: no activity state free, a newer call on an executing activity, or no worker within `HandlerTimeout`), `Cancelled` (calls the client cancelled), `HandlerFailures` (calls whose handler panicked or called `runtime.Goexit`, answered with a FAULT) |
 | `alarm.Manager` | `Malformed()`, `Unknown()` | RTA PDUs that did not decode, PDUs for no endpoint |
-| `alarm.Endpoint` | `Stats()` | `Sent`, `Received`, `Retransmits`, `Duplicates`, `OutOfSequence`, `Acks`, `Nacks`, `Busy` |
+| `alarm.Endpoint` | `Stats()` | `Sent`, `Received`, `Retransmits`, `Duplicates`, `OutOfSequence`, `Acks`, `Nacks`, `Busy`, `Failed` (`OnData` and `OnErr` calls that panicked or ended their goroutine), `Abandoned` (a call `Close` stopped waiting for) |
 | `rt.Provider` | `Stats()` | `Sent`, `SendErrors` |
-| `rt.Consumer` | `Stats()` | `Received`, `Stale` (cycle counter did not advance), `Malformed`, `WrongSource`, `Expired` (watchdog), `LastCounter` |
+| `rt.Consumer` | `Stats()` | `Received`, `Stale` (cycle counter did not advance), `Malformed`, `WrongSource`, `Expired` (watchdog), `LastCounter`, `Overrun` (updates replaced by a newer one before `OnUpdate` took them), `Failed` (`OnUpdate` calls that panicked or ended their goroutine) |
 | `rt.Task` | `Stats()` | `Cycles`, `Missed`, `MaxLateness`, `MeanLateness`, `MinInterval`, `MaxInterval`: the scheduling jitter of a provider or watchdog |
 | `rt.Dispatcher` | `Unknown()` | cyclic frames for no consumer |
-| `device.Device` | `Stats()` | the `dcp.Responder` and `rpc.Server` counters above, `UnknownFrames` (cyclic frames for no AR), per IOCAR (`ARs`, keyed by `ARInfo.ID`) the `rt.Consumer` and `rt.Provider` counters: output frames from another source, stale, malformed, watchdog expiries; `Callbacks` (`profinet.CallbackStats`): the application callbacks running and those abandoned by an AR's abort, by their request's deadline or by `Close`; and `Busy`: the RPC requests refused at once because every reservation for application code (6 of the 8 RPC workers, one per source address) or its source's was taken |
-| `controller.Device` | `Stats()` | `Connects`, `Aborts`, `Alarms`, and the `Provider`, `Consumer` and `Cycle` stats of the current AR |
-| `controller.Controller` | `Callbacks()` | the `OnState`, `OnAlarm` and `Metrics` calls of its devices that run, and those `Close` abandoned |
+| `device.Device` | `Stats()` | the `dcp.Responder` and `rpc.Server` counters above, `UnknownFrames` (cyclic frames for no AR), per IOCAR (`ARs`, keyed by `ARInfo.ID`) the `rt.Consumer` and `rt.Provider` counters: output frames from another source, stale, malformed, watchdog expiries; `Callbacks` (`profinet.CallbackStats`): the application callbacks running and those abandoned by an AR's abort, by their request's deadline or by `Close`, the observations (`Metrics`, `Events`, `StateChanged`) and the log entries; `Store` (`device.StoreStats`): the saves of `Config.Store` (saved, failed, refused as busy, reconciled, and whether the store is uncertain); and `Busy`: the RPC requests refused at once because every reservation for application code (6 of the 8 RPC workers, one per source address) or its source's was taken |
+| `controller.Device` | `Stats()` | `Connects`, `Aborts`, `Alarms`, `Notifications` (the `OnState` and `OnAlarm` calls: delivered, dropped, failed, abandoned), and the `Provider`, `Consumer` and `Cycle` stats of the current AR |
+| `controller.Controller` | `Callbacks()` | `Observations`: the `Metrics` calls (and `Allowlist.Refused` reports from the controller's own goroutines); `Log` |
 | `netstack.Stack` | `Stats()` | `ReceivedIP`, `SentIP`, `BadChecksum`, `Fragments`, `NoSocket`, `Overflow`, `ARPRequests`, `ARPReplys` |
 | `l2/bridge.Bridge` | `Stats(port)` | `Received`, `Sent`, `Local` (delivered to the device), `Forwarded`, `Dropped` (blocked, boundary, full queue), `SendErrs` |
-| `mrp.Entity` | `Status()` | role and acting role, state, ring open, blocked ports, `Transitions`, `TestsSent`, `TestsReceived`, `TopologyChanges`, `LinkChanges`, `Forwarded`, `Malformed` (`device.Device.MRPStatus()` on a device) |
+| `mrp.Entity` | `Status()`, `Notifications()` | role and acting role, state, ring open, blocked ports, `Transitions`, `TestsSent`, `TestsReceived`, `TopologyChanges`, `LinkChanges`, `Forwarded`, `Malformed` (`device.Device.MRPStatus()` on a device); the `OnChange` calls (delivered, coalesced as dropped, failed, abandoned) |
 | `snmp.Agent` | `Stats()` | the snmp group counters (`InPkts`, `OutPkts`, `InBadVersions`, `InBadCommunityNames`, `InASNParseErrs`, requests by type, `OutTooBigs`, `OutNoSuchNames`, `OutGetResponses`) and `SilentDrops`, `UnsupportedPDUs`, `RateLimited`, `Disabled` (datagrams dropped while a controller disabled the agent with CIMSNMPAdjust) |
 | `vnet.Endpoint` | `Stats()` | `Sent`, `Received`, `Dropped`, `Duplicated`, `Corrupted`, `Reordered` (injected faults), `Overflow`, `LinkDrops` |
 
 ## Events
 
 - `dcp.Policy.Audit` receives an event for every DCP Set block a device
-  applied, refused or rate-limited (its requester, block and outcome).
+  applied, refused or rate-limited (its requester, block and outcome), on
+  the responder's observation goroutine.
 - `controller.DeviceConfig.OnState(from, to, err)` reports every transition
   of a device's lifecycle with the error of a failure;
-  `OnAlarm(AlarmEvent)` every alarm received, before the controller
-  acknowledges it.
+  `OnAlarm(AlarmEvent)` every alarm received, after the controller
+  acknowledged it. Both run on the device's notification goroutine; the
+  lifecycle and the alarm goroutine do not wait for them.
 - `device.Handler.StateChanged(ar, from, to)` reports every AR transition on
-  the device, `AlarmAck` every acknowledgement, `NameChanged`, `IPChanged`,
-  `Signal` and `ResetToFactory` the DCP requests.
+  the device (on the observation goroutine), `AlarmAck` every
+  acknowledgement, `NameChanged`, `IPChanged`, `Signal` and
+  `ResetToFactory` the DCP requests (on the responder's Set goroutine,
+  which Identify and Get do not wait for).
 - `controller.Device.AR()` and `device.Device.ARs()` describe the current
   ARs; `controller.Device.ModuleDiff()` the differences the device reported.
 
 ## Security-relevant facts
 
 The facts an application needs for audit records and detection, as typed
-values (policy 1.7, OBS-R02). Every one is opt-in and called synchronously
-on the goroutine that observed it, which waits while it runs, so it keeps
-order and needs no queue; it must return at once. One that panics or calls
-`runtime.Goexit` changes nothing. The library keeps no queue of its own:
-an application that forwards facts elsewhere owns that queue and what it
-drops.
+values (policy 1.7, OBS-R02). Every one is opt-in. Since v0.30.0 the
+observations (`Events`, `StateChanged`, `Metrics`, `Policy.Audit`) are
+delivered in their order on the component's observation goroutine through
+a bounded queue that the goroutine that observed them does not wait for
+(ADR-0021 of the engineering standards: drop and count). One that does
+not fit is dropped and counted in `Callbacks.Observations.Dropped`, so a
+gap is visible without the callback; one that panics or calls
+`runtime.Goexit` is counted as failed and changes nothing.
+`Allowlist.Refused` and `SetAllowlist.Refused` run on the application's
+goroutine that made the refused call; a refusal on a goroutine of the
+controller is queued as the observations are.
 
 | Fact | Where | Key | Stage it names |
 |---|---|---|---|

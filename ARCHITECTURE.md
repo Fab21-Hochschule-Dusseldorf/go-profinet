@@ -33,7 +33,7 @@ agent on UDP 161; **`store`**, where a device keeps its permanent state.
   logger interfaces. Every package imports it; nothing else is shared.
 - **`ethernet`** encodes and decodes Ethernet II frames with an optional
   802.1Q tag. **`l2`** defines `Port` (read and write whole frames) and `Mux`,
-  the one reader of a port that hands frames to subscriptions by a matcher
+  the one reader of a port that hands frames to subscriptions by a selector (or a matcher their Recv runs)
   (EtherType, FrameID range) through bounded queues. Nothing above `l2` reads
   a port.
 - **Layer 2 protocols** (`dcp`, `lldp`, `alarm`, `rt`) each subscribe to the
@@ -74,8 +74,18 @@ still running then is abandoned and counted, never joined.
 | `controller.Controller` | its DCP client, RPC client and server, alarm manager, dispatcher and scheduler, and **one lifecycle goroutine per device** |
 | `device.Device` | its DCP responder, an LLDP agent per port, RPC client and server, alarm manager, dispatcher and scheduler, a link watcher and the PDev evaluator, the MRP entity and SNMP agent when configured; per AR, a watchdog and the ApplicationReady call; per shared-device handover, the plug sequence |
 
-Application callbacks (`controller.DeviceConfig.OnState`, `OnAlarm`, the
-`device.Handler` methods) run on these goroutines and must return promptly.
+Since v0.30.0, observations (`Metrics`, `device.Config.Events`,
+`Handler.StateChanged`, `dcp.Policy.Audit`, the Loggers) and notifications
+(`controller.DeviceConfig.OnState` and `OnAlarm`, `lldp` and `mrp`
+`OnChange`, `rt.Consumer.OnUpdate`, `alarm` `OnData` and `OnErr`) are
+delivered on a goroutine of their own through a bounded queue, dropped and
+counted when it is full, recovered and counted when they panic. Decisions
+and data the protocol needs (`Authorize`, `ReadRecord`, `WriteRecord`,
+`PrmEnd`, `Store`) run on goroutines of their own bounded by
+their request's context, `StoreTimeout` or `CloseTimeout`, within the
+reservation of 6 of the 8 RPC workers; a DCP Set runs on the responder's
+Set goroutine, which Identify and Get do not wait for. An `l2.Matcher`
+runs in its subscription's `Recv`, not on the demultiplexer.
 
 ## The controller
 

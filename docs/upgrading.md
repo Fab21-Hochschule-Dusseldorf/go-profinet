@@ -3,6 +3,105 @@
 What an application changes when it moves to a release whose notes have a
 "Breaking" section. Releases without one need nothing.
 
+## v0.30.0
+
+The Go API is compatible (additions only). What changed is on which
+goroutine application code runs, and that a protocol goroutine no longer
+waits for it.
+
+### Observations arrive after the event, and can be dropped
+
+`Metrics` (device and controller), `device.Config.Events`,
+`device.Handler.StateChanged` and `dcp.Policy.Audit` are called on the
+component's observation goroutine, in their order, through a bounded queue
+(256). The answer, acknowledgement or transition they report has already
+gone out when they run. An observation that does not fit is dropped and
+counted in `Callbacks.Observations` of `Stats()` (device, DCP responder)
+or `Controller.Callbacks()`.
+
+- Code that expected `StateChanged` to have run when the call that caused
+  the transition returned waits for it (a channel the method closes, or a
+  poll of `ARs`).
+- A test that reads counters right after a call waits until
+  `Callbacks.Observations.Delivered` reaches what it expects.
+- `Config.Events`, `Metrics` and `Audit` no longer make the device take a
+  reservation of its RPC workers; `Handler`, `Authorize` and `Store` do.
+
+### Controller notifications: OnState and OnAlarm
+
+`controller.DeviceConfig.OnState` and `OnAlarm` run on the device's
+notification goroutine. `OnAlarm` runs after the controller acknowledged
+the alarm (it used to run before). `WaitState` still returns only after
+`OnState` ran for the state it waited for, unless that notification was
+dropped (`Stats().Notifications`). Neither the lifecycle nor the alarm
+goroutine waits for them, so a blocking `OnState` no longer stops the
+reconnect.
+
+### DCP Set
+
+The responder runs a Set request, the station's Set methods, `Signal` and
+`Policy.Authorize` included, on its Set goroutine and answers Identify
+and Get meanwhile. A Set of another requester that arrives while one runs
+is refused at once with block error 4 ("resource error"); a requester
+retries it as it retries a refusal inside another requester's
+transaction. A retransmission of the Set in progress is ignored: the
+Set's answer answers it.
+
+### DCP identity
+
+The responder answers Identify, Get and Hello from a snapshot of
+`Station.Identity`, not by calling it for each request. `NewResponder`
+takes the snapshot on the caller's goroutine, and the Set goroutine takes
+it again after each Set request, as it runs the Set methods (one that
+panics keeps the snapshot and is counted in `ResponderStats.IdentityFailed`).
+An application that implements `dcp.Station` itself and changes the
+identity other than through a DCP Set (its DHCP options, its role, its
+alias) calls `Responder.SetIdentity` with the new one. The IO-Device does
+this itself.
+
+### Config.Store
+
+The device saves one change at a time, outside its locks; each call of the
+store is bounded by `Config.StoreTimeout` (5 s). A change that comes while
+another is saved is refused at once: a DCP Set with "resource error", an
+I&M or SNMP-adjust write with PNIORW "resource busy" (0xC2). A failed save
+(error, timeout, panic) leaves the store uncertain (`Stats().Store`); the
+device reads it back before the next change, once no call of the store
+runs, and restores the state it runs with. A `Store` whose calls take
+longer than `StoreTimeout` raises it.
+
+### Modeled record writes after the AR ended
+
+A `WriteRecord` of a modeled record whose Handler returns after its AR's
+abort was admitted, after its request ended, after the AR lost the
+submodule or after `Close` is answered "state conflict" (PNIORW 0xB5) and
+not stored.
+
+### Packages used on their own
+
+- `l2`: a `Matcher` runs in its subscription's `Recv`, on the caller's
+  goroutine: the demultiplexer queues every frame for such a subscription,
+  so its queue fills with frames the Matcher later skips, and `Unclaimed`
+  no longer counts them. `Mux.SubscribeSelector` selects by EtherType
+  and FrameID range on the demultiplexer, as the library's own
+  subscribers do; prefer it. A Matcher that panics skips the frame
+  (`Subscription.MatcherFailed`).
+- `rt`: `Consumer.OnUpdate` runs on a goroutine of the consumer with the
+  newest update; one replaced before it was taken is counted in
+  `ConsumerStats.Overrun`. A panic is counted (`Failed`). In
+  `Provider.Tick`, `Fill` and `Send` run without the provider's lock; an
+  `Update` made while `Fill` runs is replaced by what `Fill` writes.
+- `alarm`: `OnErr` runs on the endpoint's goroutine, as `OnData` does; ERR
+  PDUs that arrive while it runs are reported by one more call. Panics are
+  counted (`EndpointStats.Failed`); `Close` waits at most one second for a
+  call in progress.
+- `lldp`, `mrp`: `OnChange` runs on a notification goroutine of the agent
+  or entity; changes made while it runs are coalesced into one more call
+  (`Notifications`).
+- `rpc`, `dcp`, `lldp`, `mrp`, `snmp`, `l2/bridge`: the Logger is called on
+  a goroutine of the component through a bounded queue; `Close` waits at
+  most one second for it.
+
 ## v0.29.0
 
 The Go API is compatible: no exported identifier was removed or changed.

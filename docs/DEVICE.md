@@ -62,8 +62,8 @@ The `Handler` decides what the device leaves to the application:
 |--------|------------|
 | `ReadRecord`, `WriteRecord` | user (0x0000–0x7FFF) and profile (0xB000–0xBFFF) records without a `model.Record`, unknown indices (reads only: a write of another unknown index is "invalid index"); return `device.RecordError(code1, code2)` to refuse. Writes of model records are validated and stored by the device and then reported |
 | `PrmEnd` | the end of parameterization; return nil when the application is ready (the device then sends ApplicationReady), an error to abort |
-| `StateChanged`, `AlarmAck` | AR transitions, alarm acknowledgements |
-| `Signal`, `ResetToFactory`, `NameChanged`, `IPChanged` | DCP requests (with `Config.Store` the device persists the name, address and I&M records itself) |
+| `StateChanged`, `AlarmAck` | AR transitions (on the device's observation goroutine, through a bounded queue: dropped and counted in `Stats().Callbacks.Observations` when full), alarm acknowledgements |
+| `Signal`, `ResetToFactory`, `NameChanged`, `IPChanged` | DCP requests, on the responder's Set goroutine: Identify and Get are answered meanwhile, and a Set of another requester is refused with "resource error" (with `Config.Store` the device persists the name, address and I&M records itself) |
 
 ## Persistence
 
@@ -82,7 +82,15 @@ value replaces its `Config` value (`Config` is the factory state).
 
 The device saves before it applies a change: when the store fails, a DCP
 Set is refused with block error 4 ("resource error") and an I&M write with
-PNIORW 0xA1 ("application write error"), and nothing changes. A stored state
+PNIORW 0xA1 ("application write error"), and nothing changes. The device
+saves one change at a time, outside its locks, each call of the store
+bounded by `Config.StoreTimeout` (5 s): a change that comes while another
+is being saved is refused at once (block error 4, PNIORW 0xC2 "resource
+busy"). A save that failed, timed out or panicked may have stored the
+change: the device then reads the store back before the next change, once
+no call of the store still runs, and restores the state it runs with;
+until then changes are refused. `Stats().Store` counts the saves and shows
+whether the store is uncertain. A stored state
 that cannot be read or decoded is logged and reported by `StoreError()`;
 the device then starts from `Config`. `store.Dir` writes each value to a
 temporary file, syncs it and renames it over the current one, keeping the

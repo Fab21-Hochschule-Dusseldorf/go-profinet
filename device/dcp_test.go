@@ -153,6 +153,12 @@ func TestDCPPolicy(t *testing.T) {
 	if d.StationName() != "dut" {
 		t.Fatalf("renamed to %q", d.StationName())
 	}
+	// Audit events are delivered on a goroutine of the responder.
+	for deadline := time.Now().Add(failSafe); d.dcpR.Stats().Callbacks.Observations.Delivered == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no audit event")
+		}
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(events) != 1 || events[0].Outcome != dcp.AuditReadOnly || events[0].Block != dcp.DeviceName {

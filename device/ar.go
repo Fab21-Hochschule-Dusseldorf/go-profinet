@@ -15,6 +15,7 @@ import (
 	"github.com/otfabric/go-profinet"
 	"github.com/otfabric/go-profinet/alarm"
 	"github.com/otfabric/go-profinet/ethernet"
+	"github.com/otfabric/go-profinet/internal/hook"
 	"github.com/otfabric/go-profinet/internal/logx"
 	"github.com/otfabric/go-profinet/model"
 	"github.com/otfabric/go-profinet/pnio"
@@ -188,8 +189,9 @@ func (a *ar) commit(to ARState) error {
 	return nil
 }
 
-// report reports the queued transitions to the handler, unless another
-// goroutine does: it then reports them after those before them.
+// report queues the transitions for the handler, unless another
+// goroutine does: it then queues them after those before them. The
+// handler learns of them on the observation goroutine.
 func (a *ar) report() {
 	a.mu.Lock()
 	if a.notifying {
@@ -205,7 +207,7 @@ func (a *ar) report() {
 		a.events = a.events[1:]
 		a.mu.Unlock()
 		a.d.met.OnStateChange(ev.info.ControllerName, ev.from.String(), ev.to.String(), nil)
-		a.d.handler.StateChanged(ev.info, ev.from, ev.to)
+		a.d.stateChanged(ev)
 		a.mu.Lock()
 	}
 	a.notifying = false
@@ -867,7 +869,7 @@ func (d *Device) startCyclic(a *ar, in, out *pnio.IOCRBlockReq, outID uint16) {
 		Watchdog:     time.Duration(out.DataHoldFactor) * outCycle,
 		StartupGrace: a.cmiTimeout,
 	})
-	a.consumer.OnUpdate(func(c []byte, s rt.DataStatus) { d.storeOutputs(a, c, s) })
+	hook.RTInline(a.consumer, func(c []byte, s rt.DataStatus) { d.storeOutputs(a, c, s) })
 	d.disp.Add(a.consumer)
 	ctx := d.ctx
 	// Once an abort is admitted the AR's tasks do nothing until its

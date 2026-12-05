@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/otfabric/go-profinet/alarm"
@@ -289,7 +290,9 @@ func replayDevice(t *testing.T, h Handler) (*Device, *recordedCPU) {
 // and Control (PrmEnd) requests to the device, answers its
 // ApplicationReady with the CPU's recorded answer and then feeds it the
 // CPU's cyclic output frame.
-func TestCaptureReplayStartup(t *testing.T) { replayStartup(t) }
+func TestCaptureReplayStartup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) { replayStartup(t) })
+}
 
 // replayed is the state after replayStartup: the AR in Data.
 type replayed struct {
@@ -659,85 +662,87 @@ func compareRTA(t *testing.T, what string, got, want []byte) (alarm.PDU, alarm.P
 // recorded ACK-RTA and AlarmAck, and ends the AR with the CPU's ERR-RTA
 // "AR removed" (sent at a TIA download).
 func TestCaptureReplayAlarms(t *testing.T) {
-	r := replayStartup(t)
-	r.cpu.keepCyclic()
-	ref := r.res.AlarmCR.LocalAlarmReference
+	synctest.Test(t, func(t *testing.T) {
+		r := replayStartup(t)
+		r.cpu.keepCyclic()
+		ref := r.res.AlarmCR.LocalAlarmReference
 
-	// Process alarm, high priority, slot 1/1, USI 0x0010 with one octet
-	// (frames 50893..50896).
-	done := make(chan error, 1)
-	go func() {
-		done <- r.d.SendAlarm(context.Background(), Alarm{High: true, Type: pnio.AlarmProcess, Slot: 1, Subslot: 1, HasItem: true, USI: 0x0010, Data: []byte{0x01}})
-	}()
-	got := r.cpu.next("process alarm", alarmFrom(pnio.FrameIDAlarmHigh, alarm.PDUData))
-	want := capture.MustLoad("pnio-rs/s7-1500_p-net_alarm-high-process.hex")
-	gp, wp := compareRTA(t, "AlarmNotification", got, want)
-	if !bytes.Equal(gp.VarPart, wp.VarPart) {
-		t.Errorf("AlarmNotification\n got % x\nwant % x", gp.VarPart, wp.VarPart)
-	}
-	r.cpu.send(cpuRTA(t, "pnio-rs/s7-1500_p-net_alarm-high-ack-rta-cpu.hex", ref))
-	r.cpu.send(cpuRTA(t, "pnio-rs/s7-1500_p-net_alarm-high-process-ack.hex", ref))
-	got = r.cpu.next("ACK-RTA of the AlarmAck", alarmFrom(pnio.FrameIDAlarmHigh, alarm.PDUAck))
-	compareRTA(t, "ACK-RTA", got, capture.MustLoad("pnio-rs/s7-1500_p-net_alarm-high-ack-rta-device.hex"))
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("process alarm: %v", err)
+		// Process alarm, high priority, slot 1/1, USI 0x0010 with one octet
+		// (frames 50893..50896).
+		done := make(chan error, 1)
+		go func() {
+			done <- r.d.SendAlarm(context.Background(), Alarm{High: true, Type: pnio.AlarmProcess, Slot: 1, Subslot: 1, HasItem: true, USI: 0x0010, Data: []byte{0x01}})
+		}()
+		got := r.cpu.next("process alarm", alarmFrom(pnio.FrameIDAlarmHigh, alarm.PDUData))
+		want := capture.MustLoad("pnio-rs/s7-1500_p-net_alarm-high-process.hex")
+		gp, wp := compareRTA(t, "AlarmNotification", got, want)
+		if !bytes.Equal(gp.VarPart, wp.VarPart) {
+			t.Errorf("AlarmNotification\n got % x\nwant % x", gp.VarPart, wp.VarPart)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("process alarm not acknowledged")
-	}
-	r.h.mu.Lock()
-	acks := append([]pnio.AlarmAck(nil), r.h.acks...)
-	r.h.mu.Unlock()
-	_ = acks
+		r.cpu.send(cpuRTA(t, "pnio-rs/s7-1500_p-net_alarm-high-ack-rta-cpu.hex", ref))
+		r.cpu.send(cpuRTA(t, "pnio-rs/s7-1500_p-net_alarm-high-process-ack.hex", ref))
+		got = r.cpu.next("ACK-RTA of the AlarmAck", alarmFrom(pnio.FrameIDAlarmHigh, alarm.PDUAck))
+		compareRTA(t, "ACK-RTA", got, capture.MustLoad("pnio-rs/s7-1500_p-net_alarm-high-ack-rta-device.hex"))
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("process alarm: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("process alarm not acknowledged")
+		}
+		r.h.mu.Lock()
+		acks := append([]pnio.AlarmAck(nil), r.h.acks...)
+		r.h.mu.Unlock()
+		_ = acks
 
-	// Channel diagnosis, low priority, slot 1/1, channel 4, input,
-	// appears, fault, error type 1 (frames 52813..52816).
-	go func() {
-		done <- r.d.AddDiagnosis(context.Background(), 1, 1, pnio.DiagnosisItem{ChannelNumber: 4, ChannelProperties: 0x2801, ErrorType: 0x0001})
-	}()
-	got = r.cpu.next("diagnosis alarm", alarmFrom(pnio.FrameIDAlarmLow, alarm.PDUData))
-	want = capture.MustLoad("pnio-rs/s7-1500_p-net_alarm-low-diagnosis-appears.hex")
-	gp, wp = compareRTA(t, "diagnosis AlarmNotification", got, want)
-	compareNotification(t, gp.VarPart, wp.VarPart)
-	r.cpu.send(cpuRTA(t, "pnio-rs/s7-1500_p-net_alarm-low-ack-rta-cpu.hex", ref))
-	r.cpu.send(cpuRTA(t, "pnio-rs/s7-1500_p-net_alarm-low-diagnosis-ack.hex", ref))
-	got = r.cpu.next("ACK-RTA of the diagnosis AlarmAck", alarmFrom(pnio.FrameIDAlarmLow, alarm.PDUAck))
-	compareRTA(t, "low ACK-RTA", got, capture.MustLoad("pnio-rs/s7-1500_p-net_alarm-low-ack-rta-device.hex"))
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("diagnosis alarm: %v", err)
+		// Channel diagnosis, low priority, slot 1/1, channel 4, input,
+		// appears, fault, error type 1 (frames 52813..52816).
+		go func() {
+			done <- r.d.AddDiagnosis(context.Background(), 1, 1, pnio.DiagnosisItem{ChannelNumber: 4, ChannelProperties: 0x2801, ErrorType: 0x0001})
+		}()
+		got = r.cpu.next("diagnosis alarm", alarmFrom(pnio.FrameIDAlarmLow, alarm.PDUData))
+		want = capture.MustLoad("pnio-rs/s7-1500_p-net_alarm-low-diagnosis-appears.hex")
+		gp, wp = compareRTA(t, "diagnosis AlarmNotification", got, want)
+		compareNotification(t, gp.VarPart, wp.VarPart)
+		r.cpu.send(cpuRTA(t, "pnio-rs/s7-1500_p-net_alarm-low-ack-rta-cpu.hex", ref))
+		r.cpu.send(cpuRTA(t, "pnio-rs/s7-1500_p-net_alarm-low-diagnosis-ack.hex", ref))
+		got = r.cpu.next("ACK-RTA of the diagnosis AlarmAck", alarmFrom(pnio.FrameIDAlarmLow, alarm.PDUAck))
+		compareRTA(t, "low ACK-RTA", got, capture.MustLoad("pnio-rs/s7-1500_p-net_alarm-low-ack-rta-device.hex"))
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("diagnosis alarm: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("diagnosis alarm not acknowledged")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("diagnosis alarm not acknowledged")
-	}
 
-	// The CPU's ERR-RTA "AR removed" (CF 81 FD 11). Its sequence numbers
-	// are those of another session (FFFE/FFFE): an ERR-RTA is taken
-	// whatever they are. p-net answered with its own ERR-RTA.
-	r.cpu.send(cpuRTA(t, "pnio-rs/s7-1500_p-net_alarm-err-rta-cpu-ar-removed.hex", ref))
-	got = r.cpu.next("ERR-RTA answer", alarmFrom(pnio.FrameIDAlarmLow, alarm.PDUErr))
-	// p-net echoed the CPU's status (CF 81 FD 11); this device answers
-	// "AR alarm.ind(err)" (CF 81 FD 0B), as the CPU itself answers a
-	// device's ERR-RTA (s7-1500_p-net_alarm-err-rta-cpu-reply.hex). Its sequence numbers are
-	// the low channel's counters, as in the CPU's ERR-RTA: the device's
-	// one DATA (the diagnosis, 0xFFFF) and the CPU's one DATA accepted
-	// (its AlarmAck, 0xFFFF).
-	_, gp = decodeRTA(t, got)
-	_, cp := decodeRTA(t, capture.MustLoad("pnio-rs/s7-1500_p-net_alarm-err-rta-cpu-reply.hex"))
-	if !bytes.Equal(gp.VarPart, cp.VarPart[:4]) || gp.Dst != 0 || gp.SendSeq != 0xFFFF || gp.AckSeq != 0xFFFF {
-		t.Errorf("ERR-RTA answer dst %d send/ack %#04x/%#04x status % x, want dst 0, FFFF/FFFF, % x", gp.Dst, gp.SendSeq, gp.AckSeq, gp.VarPart, cp.VarPart[:4])
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	// One read per round: the AR may leave the table between two.
-	for ars := r.d.ARs(); len(ars) != 0 && ars[0].State != ARStateClosed; ars = r.d.ARs() {
-		if time.Now().After(deadline) {
-			t.Fatalf("AR after the CPU's ERR-RTA: %+v", ars)
+		// The CPU's ERR-RTA "AR removed" (CF 81 FD 11). Its sequence numbers
+		// are those of another session (FFFE/FFFE): an ERR-RTA is taken
+		// whatever they are. p-net answered with its own ERR-RTA.
+		r.cpu.send(cpuRTA(t, "pnio-rs/s7-1500_p-net_alarm-err-rta-cpu-ar-removed.hex", ref))
+		got = r.cpu.next("ERR-RTA answer", alarmFrom(pnio.FrameIDAlarmLow, alarm.PDUErr))
+		// p-net echoed the CPU's status (CF 81 FD 11); this device answers
+		// "AR alarm.ind(err)" (CF 81 FD 0B), as the CPU itself answers a
+		// device's ERR-RTA (s7-1500_p-net_alarm-err-rta-cpu-reply.hex). Its sequence numbers are
+		// the low channel's counters, as in the CPU's ERR-RTA: the device's
+		// one DATA (the diagnosis, 0xFFFF) and the CPU's one DATA accepted
+		// (its AlarmAck, 0xFFFF).
+		_, gp = decodeRTA(t, got)
+		_, cp := decodeRTA(t, capture.MustLoad("pnio-rs/s7-1500_p-net_alarm-err-rta-cpu-reply.hex"))
+		if !bytes.Equal(gp.VarPart, cp.VarPart[:4]) || gp.Dst != 0 || gp.SendSeq != 0xFFFF || gp.AckSeq != 0xFFFF {
+			t.Errorf("ERR-RTA answer dst %d send/ack %#04x/%#04x status % x, want dst 0, FFFF/FFFF, % x", gp.Dst, gp.SendSeq, gp.AckSeq, gp.VarPart, cp.VarPart[:4])
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
+		deadline := time.Now().Add(5 * time.Second)
+		// One read per round: the AR may leave the table between two.
+		for ars := r.d.ARs(); len(ars) != 0 && ars[0].State != ARStateClosed; ars = r.d.ARs() {
+			if time.Now().After(deadline) {
+				t.Fatalf("AR after the CPU's ERR-RTA: %+v", ars)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
 }
 
 // compareNotification compares two AlarmNotification blocks field by
@@ -788,100 +793,102 @@ func compareNotification(t *testing.T, got, want []byte) {
 // answers with those of the recorded devices (PLCSIM Advanced and p-net,
 // both software).
 func TestCaptureReplayDCP(t *testing.T) {
-	d, cpu := replayDevice(t, NopHandler{})
-	isDCP := func(id uint16) func([]byte) bool {
-		return func(f []byte) bool {
-			e, err := ethernet.Decode(f)
-			return err == nil && e.EtherType == ethernet.EtherTypeProfinet && len(e.Payload) >= 2 && binary.BigEndian.Uint16(e.Payload) == id
+	synctest.Test(t, func(t *testing.T) {
+		d, cpu := replayDevice(t, NopHandler{})
+		isDCP := func(id uint16) func([]byte) bool {
+			return func(f []byte) bool {
+				e, err := ethernet.Decode(f)
+				return err == nil && e.EtherType == ethernet.EtherTypeProfinet && len(e.Payload) >= 2 && binary.BigEndian.Uint16(e.Payload) == id
+			}
 		}
-	}
 
-	// Set IP: the CPU assigns 172.16.2.10/24, gateway 172.16.2.10,
-	// temporary (BlockQualifier 0), in a frame tagged with VID 0.
-	cpu.send(capture.MustLoad("pnio-rs/s7-1500_p-net_dcp-set-ip-req.hex"))
-	got := cpu.next("Set response", isDCP(dcp.FrameIDGetSet))
-	ge, _ := ethernet.Decode(got)
-	we, _ := ethernet.Decode(capture.MustLoad("pnio-rs/s7-1500_p-net_dcp-set-ip-res.hex"))
-	gf, err := dcp.Decode(ge.Payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wf, err := dcp.Decode(we.Payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The response is untagged, as p-net's (the request's VID 0 only
-	// carries a priority).
-	gb, _ := gf.AppendTo(nil)
-	wb, _ := wf.AppendTo(nil)
-	if ge.Tagged != we.Tagged || !bytes.Equal(gb, wb) {
-		t.Errorf("Set response tagged %v\n got % x\nwant % x", ge.Tagged, gb, wb)
-	}
-	if s := d.IP(); s.Addr != recDevIP || s.Gateway != recDevIP {
-		t.Errorf("IP after the CPU's Set: %v", s)
-	}
-
-	// The tool's Set NameOfStation "%n%n%n " with End-Transaction, which
-	// the recorded S7-300 accepted (unknown_s7-300ec_dcp-set-name.pcap
-	// frame 4: both blocks error 0). Intentional difference: this device refuses a name
-	// that is no valid NameOfStation and keeps its own.
-	hostile := append([]byte(nil), capture.MustLoad("ics-pcaps/unknown_s7-300ec_dcp-set-name.pcap#3")...)
-	copy(hostile[0:6], recDevMAC[:])
-	copy(hostile[6:12], recCPUMAC[:])
-	cpu.send(hostile)
-	got = cpu.next("Set name response", isDCP(dcp.FrameIDGetSet))
-	ge, _ = ethernet.Decode(got)
-	gf, err = dcp.Decode(ge.Payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var errs []dcp.BlockError
-	for _, b := range gf.Blocks {
-		r, err := dcp.DecodeControlResponse(b.Data)
+		// Set IP: the CPU assigns 172.16.2.10/24, gateway 172.16.2.10,
+		// temporary (BlockQualifier 0), in a frame tagged with VID 0.
+		cpu.send(capture.MustLoad("pnio-rs/s7-1500_p-net_dcp-set-ip-req.hex"))
+		got := cpu.next("Set response", isDCP(dcp.FrameIDGetSet))
+		ge, _ := ethernet.Decode(got)
+		we, _ := ethernet.Decode(capture.MustLoad("pnio-rs/s7-1500_p-net_dcp-set-ip-res.hex"))
+		gf, err := dcp.Decode(ge.Payload)
 		if err != nil {
 			t.Fatal(err)
 		}
-		errs = append(errs, r.Error)
-	}
-	if len(errs) != 2 || errs[0] == dcp.BlockErrorNone || d.StationName() != "rt-labs-dev" {
-		t.Errorf("hostile Set name: errors %v, name %q", errs, d.StationName())
-	}
-
-	// Identify by name: rename the device to the bench-1 name first.
-	d2, cpu2 := replayDeviceNamed(t, "i-device")
-	_ = d2
-	cpu2.send(capture.MustLoad("pnio-rs/s7-1500_plcsim_dcp-identify-req.hex"))
-	got = cpu2.next("Identify response", isDCP(dcp.FrameIDIdentifyResponse))
-	ge, _ = ethernet.Decode(got)
-	we, _ = ethernet.Decode(capture.MustLoad("pnio-rs/s7-1500_plcsim_dcp-identify-res.hex"))
-	gf, err = dcp.Decode(ge.Payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wf, err = dcp.Decode(we.Payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ge.Dst != recCPUMAC || gf.Xid != wf.Xid || gf.Service != wf.Service || gf.Type != wf.Type {
-		t.Errorf("Identify response to %v xid %#x %v/%v, recorded to %v xid %#x %v/%v", ge.Dst, gf.Xid, gf.Service, gf.Type, we.Dst, wf.Xid, wf.Service, wf.Type)
-	}
-	gid, err := dcp.ParseIdentity(ge.Src, gf.Blocks)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if gid.NameOfStation != "i-device" || gid.VendorID != 0x0493 || gid.DeviceID != 0x0002 || gid.Role != dcp.RoleIODevice {
-		t.Errorf("identity %+v", gid)
-	}
-	// Both answer the blocks PLCSIM answered (other identity values).
-	have := map[dcp.BlockID]bool{}
-	for _, b := range gf.Blocks {
-		have[b.ID] = true
-	}
-	for _, b := range wf.Blocks {
-		if !have[b.ID] {
-			t.Errorf("Identify response lacks block %s that PLCSIM sent", b.ID)
+		wf, err := dcp.Decode(we.Payload)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
+		// The response is untagged, as p-net's (the request's VID 0 only
+		// carries a priority).
+		gb, _ := gf.AppendTo(nil)
+		wb, _ := wf.AppendTo(nil)
+		if ge.Tagged != we.Tagged || !bytes.Equal(gb, wb) {
+			t.Errorf("Set response tagged %v\n got % x\nwant % x", ge.Tagged, gb, wb)
+		}
+		if s := d.IP(); s.Addr != recDevIP || s.Gateway != recDevIP {
+			t.Errorf("IP after the CPU's Set: %v", s)
+		}
+
+		// The tool's Set NameOfStation "%n%n%n " with End-Transaction, which
+		// the recorded S7-300 accepted (unknown_s7-300ec_dcp-set-name.pcap
+		// frame 4: both blocks error 0). Intentional difference: this device refuses a name
+		// that is no valid NameOfStation and keeps its own.
+		hostile := append([]byte(nil), capture.MustLoad("ics-pcaps/unknown_s7-300ec_dcp-set-name.pcap#3")...)
+		copy(hostile[0:6], recDevMAC[:])
+		copy(hostile[6:12], recCPUMAC[:])
+		cpu.send(hostile)
+		got = cpu.next("Set name response", isDCP(dcp.FrameIDGetSet))
+		ge, _ = ethernet.Decode(got)
+		gf, err = dcp.Decode(ge.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var errs []dcp.BlockError
+		for _, b := range gf.Blocks {
+			r, err := dcp.DecodeControlResponse(b.Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			errs = append(errs, r.Error)
+		}
+		if len(errs) != 2 || errs[0] == dcp.BlockErrorNone || d.StationName() != "rt-labs-dev" {
+			t.Errorf("hostile Set name: errors %v, name %q", errs, d.StationName())
+		}
+
+		// Identify by name: rename the device to the bench-1 name first.
+		d2, cpu2 := replayDeviceNamed(t, "i-device")
+		_ = d2
+		cpu2.send(capture.MustLoad("pnio-rs/s7-1500_plcsim_dcp-identify-req.hex"))
+		got = cpu2.next("Identify response", isDCP(dcp.FrameIDIdentifyResponse))
+		ge, _ = ethernet.Decode(got)
+		we, _ = ethernet.Decode(capture.MustLoad("pnio-rs/s7-1500_plcsim_dcp-identify-res.hex"))
+		gf, err = dcp.Decode(ge.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wf, err = dcp.Decode(we.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ge.Dst != recCPUMAC || gf.Xid != wf.Xid || gf.Service != wf.Service || gf.Type != wf.Type {
+			t.Errorf("Identify response to %v xid %#x %v/%v, recorded to %v xid %#x %v/%v", ge.Dst, gf.Xid, gf.Service, gf.Type, we.Dst, wf.Xid, wf.Service, wf.Type)
+		}
+		gid, err := dcp.ParseIdentity(ge.Src, gf.Blocks)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gid.NameOfStation != "i-device" || gid.VendorID != 0x0493 || gid.DeviceID != 0x0002 || gid.Role != dcp.RoleIODevice {
+			t.Errorf("identity %+v", gid)
+		}
+		// Both answer the blocks PLCSIM answered (other identity values).
+		have := map[dcp.BlockID]bool{}
+		for _, b := range gf.Blocks {
+			have[b.ID] = true
+		}
+		for _, b := range wf.Blocks {
+			if !have[b.ID] {
+				t.Errorf("Identify response lacks block %s that PLCSIM sent", b.ID)
+			}
+		}
+	})
 }
 
 // replayDeviceNamed is replayDevice with another station name.
@@ -894,9 +901,17 @@ func replayDeviceNamed(t *testing.T, name string) (*Device, *recordedCPU) {
 		t.Fatal(err)
 	}
 	mux := l2.NewMux(ep)
-	t.Cleanup(func() { _ = mux.Close(); _ = ep.Close() })
+	// The device's sockets are those of an in-memory stack, not of the
+	// host: a test in a synctest bubble then waits on nothing outside it.
+	// The stack's address is not the device's (it has none).
+	st, err := netstack.New(mux, netstack.Config{Addr: netip.MustParseAddr("192.0.2.1"), Mask: mask})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close(); _ = mux.Close(); _ = ep.Close() })
 	cpu := newRecordedCPU(t, n)
-	d, err := New(Config{Model: pnetModel(), Mux: mux, StationName: name, NoResponseDelay: true, DisableLLDP: true, Handler: NopHandler{}})
+	d, err := New(Config{Model: pnetModel(), Mux: mux, StationName: name, NoResponseDelay: true, DisableLLDP: true, Handler: NopHandler{},
+		ListenPacket: st.ListenPacket})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -909,138 +924,142 @@ func replayDeviceNamed(t *testing.T, name string) (*Device, *recordedCPU) {
 // a device named "switch3": it answers Identify All and the two requests
 // for its own name, with their Xid, and no other.
 func TestCaptureReplayDCPRequests(t *testing.T) {
-	_, cpu := replayDeviceNamed(t, "switch3")
-	var reqs [][]byte
-	for _, p := range []string{"ics-pcaps/scalance_unknown_dcp-identify.pcap", "ics-pcaps/unknown_s7-300ec_dcp-set-name.pcap", "wireshark/unknown_scalance-x208_dcp-set-ip.pcap"} {
-		fr, err := capture.ReadPcap(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, f := range fr {
-			e, err := ethernet.Decode(f)
-			if err != nil || e.EtherType != ethernet.EtherTypeProfinet {
-				continue
+	synctest.Test(t, func(t *testing.T) {
+		_, cpu := replayDeviceNamed(t, "switch3")
+		var reqs [][]byte
+		for _, p := range []string{"ics-pcaps/scalance_unknown_dcp-identify.pcap", "ics-pcaps/unknown_s7-300ec_dcp-set-name.pcap", "wireshark/unknown_scalance-x208_dcp-set-ip.pcap"} {
+			fr, err := capture.ReadPcap(p)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if d, err := dcp.Decode(e.Payload); err == nil && d.Service == dcp.ServiceIdentify && d.Type == dcp.TypeRequest {
-				// From the CPU's port, so that the answer reaches it; the
-				// recorded destination (multicast or the device) is kept
-				// unless it named another device.
-				b := append([]byte(nil), f...)
-				if b[0]&1 == 0 {
-					copy(b[0:6], recDevMAC[:])
+			for _, f := range fr {
+				e, err := ethernet.Decode(f)
+				if err != nil || e.EtherType != ethernet.EtherTypeProfinet {
+					continue
 				}
-				copy(b[6:12], recCPUMAC[:])
-				reqs = append(reqs, b)
+				if d, err := dcp.Decode(e.Payload); err == nil && d.Service == dcp.ServiceIdentify && d.Type == dcp.TypeRequest {
+					// From the CPU's port, so that the answer reaches it; the
+					// recorded destination (multicast or the device) is kept
+					// unless it named another device.
+					b := append([]byte(nil), f...)
+					if b[0]&1 == 0 {
+						copy(b[0:6], recDevMAC[:])
+					}
+					copy(b[6:12], recCPUMAC[:])
+					reqs = append(reqs, b)
+				}
 			}
 		}
-	}
-	if len(reqs) != 16 {
-		t.Fatalf("%d recorded Identify requests, tshark 16", len(reqs))
-	}
-	want := map[uint32]bool{0x0300BF9A: true, 0x0300BF9B: true, 0x01000001: true}
-	for _, r := range reqs {
-		cpu.send(r)
-	}
-	got := map[uint32]int{}
-	deadline := time.After(2 * time.Second)
-	for done := false; !done; {
-		select {
-		case f := <-cpu.frames:
-			e, err := ethernet.Decode(f)
-			if err != nil || e.EtherType != ethernet.EtherTypeProfinet {
-				continue
+		if len(reqs) != 16 {
+			t.Fatalf("%d recorded Identify requests, tshark 16", len(reqs))
+		}
+		want := map[uint32]bool{0x0300BF9A: true, 0x0300BF9B: true, 0x01000001: true}
+		for _, r := range reqs {
+			cpu.send(r)
+		}
+		got := map[uint32]int{}
+		deadline := time.After(2 * time.Second)
+		for done := false; !done; {
+			select {
+			case f := <-cpu.frames:
+				e, err := ethernet.Decode(f)
+				if err != nil || e.EtherType != ethernet.EtherTypeProfinet {
+					continue
+				}
+				if d, err := dcp.Decode(e.Payload); err == nil && d.Service == dcp.ServiceIdentify && d.Type == dcp.TypeResponseSuccess {
+					got[d.Xid]++
+				}
+			case <-deadline:
+				done = true
 			}
-			if d, err := dcp.Decode(e.Payload); err == nil && d.Service == dcp.ServiceIdentify && d.Type == dcp.TypeResponseSuccess {
-				got[d.Xid]++
+		}
+		for x := range want {
+			if got[x] == 0 {
+				t.Errorf("no answer to Xid %#08x", x)
 			}
-		case <-deadline:
-			done = true
 		}
-	}
-	for x := range want {
-		if got[x] == 0 {
-			t.Errorf("no answer to Xid %#08x", x)
+		for x := range got {
+			if !want[x] {
+				t.Errorf("answered Xid %#08x, a request for another name", x)
+			}
 		}
-	}
-	for x := range got {
-		if !want[x] {
-			t.Errorf("answered Xid %#08x, a request for another name", x)
+		// The two Identify All requests share Xid 0x01000001.
+		if got[0x01000001] != 2 {
+			t.Errorf("%d answers to the two Identify All requests", got[0x01000001])
 		}
-	}
-	// The two Identify All requests share Xid 0x01000001.
-	if got[0x01000001] != 2 {
-		t.Errorf("%d answers to the two Identify All requests", got[0x01000001])
-	}
+	})
 }
 
 // TestCaptureReplayOtherControllers sends the Connect request of a 2009
 // Siemens controller and the Read Implicit of a tool (to a GE device) to
 // the device and classifies its answers against the recording.
 func TestCaptureReplayOtherControllers(t *testing.T) {
-	_, cpu := replayDevice(t, NopHandler{})
-	// The recorded addresses are those of other networks: move the
-	// requests to the device's and the CPU's (MAC, IP, IP checksum).
-	move := func(ref string) []byte {
-		u, err := capture.DecodeUDP(capture.MustLoad(ref))
-		if err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		_, cpu := replayDevice(t, NopHandler{})
+		// The recorded addresses are those of other networks: move the
+		// requests to the device's and the CPU's (MAC, IP, IP checksum).
+		move := func(ref string) []byte {
+			u, err := capture.DecodeUDP(capture.MustLoad(ref))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return udpFrame(recDevMAC, recCPUMAC, netip.AddrPortFrom(recCPUIP, u.Src.Port()), netip.AddrPortFrom(recDevIP, u.Dst.Port()), u.Payload)
 		}
-		return udpFrame(recDevMAC, recCPUMAC, netip.AddrPortFrom(recCPUIP, u.Src.Port()), netip.AddrPortFrom(recDevIP, u.Dst.Port()), u.Payload)
-	}
 
-	// Read Implicit I&M0FilterData: the GE device answered with a
-	// submodule, a module (slot 1 carries its own I&M0) and a device
-	// block. Legitimate difference: this device's only I&M0 carrier is the
-	// DAP, so it sends no I&M0FilterDataModule, which IEC 61158-6-10 makes
-	// optional; the other two are the same block types.
-	cpu.send(move("ics-pcaps/unknown_ge-ip-device_read-implicit.pcap#1"))
-	got := cpu.next("Read Implicit response", rpcFrom(rpc.TypeResponse))
-	_, _, gst, _, gb := decodeRPC(t, got)
-	_, _, wst, _, wb := decodeRPC(t, capture.MustLoad("ics-pcaps/unknown_ge-ip-device_read-implicit.pcap#2"))
-	types := func(b []byte) []pnio.BlockType {
-		blks, err := pnio.SplitBlocks(b)
+		// Read Implicit I&M0FilterData: the GE device answered with a
+		// submodule, a module (slot 1 carries its own I&M0) and a device
+		// block. Legitimate difference: this device's only I&M0 carrier is the
+		// DAP, so it sends no I&M0FilterDataModule, which IEC 61158-6-10 makes
+		// optional; the other two are the same block types.
+		cpu.send(move("ics-pcaps/unknown_ge-ip-device_read-implicit.pcap#1"))
+		got := cpu.next("Read Implicit response", rpcFrom(rpc.TypeResponse))
+		_, _, gst, _, gb := decodeRPC(t, got)
+		_, _, wst, _, wb := decodeRPC(t, capture.MustLoad("ics-pcaps/unknown_ge-ip-device_read-implicit.pcap#2"))
+		types := func(b []byte) []pnio.BlockType {
+			blks, err := pnio.SplitBlocks(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ts []pnio.BlockType
+			for _, x := range blks {
+				if len(ts) == 0 || ts[len(ts)-1] != x.Header.Type {
+					ts = append(ts, x.Header.Type)
+				}
+			}
+			return ts
+		}
+		if gst != wst || fmt.Sprint(types(gb)) != "[IODReadResHeader Block(0x0030) Block(0x0032)]" || fmt.Sprint(types(wb)) != "[IODReadResHeader Block(0x0030) Block(0x0031) Block(0x0032)]" {
+			t.Errorf("Read Implicit I&M0FilterData: %v blocks %v, GE device %v %v", gst, types(gb), wst, types(wb))
+		}
+
+		// Connect of the 2009 Siemens controller, for another device (DAP
+		// 0x00020005, modules in the profile API 0x3A00). Accepted with a
+		// ModuleDiffBlock: the DAP's module wrong, the API 0x3A00 modules
+		// missing. What the recorded device answered is not in the file.
+		cpu.send(move("ics-pcaps/s7-300_unknown_connect-req.pcap#1"))
+		got = cpu.next("Connect response", rpcFrom(rpc.TypeResponse))
+		_, _, gst, _, gb = decodeRPC(t, got)
+		if gst != (pnio.Status{}) {
+			t.Fatalf("Connect refused: %v", gst)
+		}
+		res, err := pnio.DecodeConnectResponse(gb)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var ts []pnio.BlockType
-		for _, x := range blks {
-			if len(ts) == 0 || ts[len(ts)-1] != x.Header.Type {
-				ts = append(ts, x.Header.Type)
+		if res.ModuleDiff == nil {
+			t.Fatal("no ModuleDiffBlock for a configuration of another device")
+		}
+		states := map[uint32][]uint16{}
+		for _, a := range res.ModuleDiff.APIs {
+			for _, m := range a.Modules {
+				states[a.API] = append(states[a.API], m.State)
 			}
 		}
-		return ts
-	}
-	if gst != wst || fmt.Sprint(types(gb)) != "[IODReadResHeader Block(0x0030) Block(0x0032)]" || fmt.Sprint(types(wb)) != "[IODReadResHeader Block(0x0030) Block(0x0031) Block(0x0032)]" {
-		t.Errorf("Read Implicit I&M0FilterData: %v blocks %v, GE device %v %v", gst, types(gb), wst, types(wb))
-	}
-
-	// Connect of the 2009 Siemens controller, for another device (DAP
-	// 0x00020005, modules in the profile API 0x3A00). Accepted with a
-	// ModuleDiffBlock: the DAP's module wrong, the API 0x3A00 modules
-	// missing. What the recorded device answered is not in the file.
-	cpu.send(move("ics-pcaps/s7-300_unknown_connect-req.pcap#1"))
-	got = cpu.next("Connect response", rpcFrom(rpc.TypeResponse))
-	_, _, gst, _, gb = decodeRPC(t, got)
-	if gst != (pnio.Status{}) {
-		t.Fatalf("Connect refused: %v", gst)
-	}
-	res, err := pnio.DecodeConnectResponse(gb)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.ModuleDiff == nil {
-		t.Fatal("no ModuleDiffBlock for a configuration of another device")
-	}
-	states := map[uint32][]uint16{}
-	for _, a := range res.ModuleDiff.APIs {
-		for _, m := range a.Modules {
-			states[a.API] = append(states[a.API], m.State)
+		if len(states[0x3A00]) != 2 || states[0x3A00][0] != pnio.ModuleStateNoModule || len(states[0]) != 1 || states[0][0] != pnio.ModuleStateWrong {
+			t.Errorf("ModuleDiff module states %v", states)
 		}
-	}
-	if len(states[0x3A00]) != 2 || states[0x3A00][0] != pnio.ModuleStateNoModule || len(states[0]) != 1 || states[0][0] != pnio.ModuleStateWrong {
-		t.Errorf("ModuleDiff module states %v", states)
-	}
-	if len(res.IOCRs) != 2 || res.IOCRs[1].FrameID == pnio.FrameIDAssign {
-		t.Errorf("IOCRBlockRes %+v: the output FrameID the controller left to the device", res.IOCRs)
-	}
+		if len(res.IOCRs) != 2 || res.IOCRs[1].FrameID == pnio.FrameIDAssign {
+			t.Errorf("IOCRBlockRes %+v: the output FrameID the controller left to the device", res.IOCRs)
+		}
+	})
 }

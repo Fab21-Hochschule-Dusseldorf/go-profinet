@@ -126,9 +126,7 @@ func New(mux *l2.Mux, cfg Config) (*Stack, error) {
 	if err := checkAddr(cfg.Addr, cfg.Mask, cfg.Gateway); err != nil {
 		return nil, err
 	}
-	sub, err := mux.Subscribe(func(f *ethernet.Frame) bool {
-		return f.EtherType == ethernet.EtherTypeIPv4 || f.EtherType == ethernet.EtherTypeARP
-	}, 256)
+	sub, err := mux.SubscribeSelector(l2.Selector{EtherTypes: []ethernet.EtherType{ethernet.EtherTypeIPv4, ethernet.EtherTypeARP}}, 256)
 	if err != nil {
 		return nil, err
 	}

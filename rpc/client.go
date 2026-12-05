@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/otfabric/go-profinet"
+	"github.com/otfabric/go-profinet/internal/logx"
 )
 
 // ClientOptions configure a [Client].
@@ -81,8 +82,10 @@ type Client struct {
 	conn  net.PacketConn
 	owned bool
 	opts  ClientOptions
-	log   profinet.Logger
-	drep  [3]byte
+	// lane delivers the log entries when the client owns it.
+	lane *logx.Lane
+	log  profinet.Logger
+	drep [3]byte
 
 	acts chan *activity
 
@@ -113,15 +116,13 @@ func NewClient(conn net.PacketConn, owned bool, opts ClientOptions) *Client {
 	if opts.Activities <= 0 {
 		opts.Activities = 4
 	}
-	log := opts.Logger
-	if log == nil {
-		log = profinet.NopLogger()
-	}
+	lane, log := logx.Owned(opts.Logger)
 	c := &Client{
 		conn:  conn,
 		owned: owned,
 		opts:  opts,
 		log:   log,
+		lane:  lane,
 		acts:  make(chan *activity, opts.Activities),
 		calls: make(map[UUID]*clientCall),
 		done:  make(chan struct{}),
@@ -180,6 +181,7 @@ func (c *Client) Close() error {
 			_ = c.conn.SetReadDeadline(time.Now())
 		}
 		c.wg.Wait()
+		logx.CloseOwned(c.lane, logCloseTimeout)
 	})
 	return err
 }

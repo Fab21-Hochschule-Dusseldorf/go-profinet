@@ -486,7 +486,12 @@ func TestCloseAbandonsABlockedCallback(t *testing.T) {
 				within(t, h.entered, "the callback")
 				within(t, closeDevice(d), "Close")
 				s := d.Stats().Callbacks
-				if s.Abandoned != 1 || s.AbandonedTotal != 1 {
+				if site == "StateChanged" {
+					// Reported on the observation goroutine.
+					if s.Observations.Abandoned != 1 || s.AbandonedTotal != 0 {
+						t.Fatalf("callbacks after Close %+v, want the observation abandoned", s)
+					}
+				} else if s.Abandoned != 1 || s.AbandonedTotal != 1 {
 					t.Fatalf("callbacks after Close %+v, want the one abandoned", s)
 				}
 			})
@@ -503,7 +508,11 @@ func TestCloseAbandonsABlockedCallback(t *testing.T) {
 			if left := leakcheck.Wait(before, leakcheck.Grace); len(left) != 0 {
 				t.Fatalf("after the callback returned: %s", leakcheck.Report(left))
 			}
-			if s := d.Stats().Callbacks; s.Running != 0 || s.Abandoned != 0 || s.AbandonedTotal != 1 {
+			want := uint64(1)
+			if site == "StateChanged" {
+				want = 0
+			}
+			if s := d.Stats().Callbacks; s.Running != 0 || s.Abandoned != 0 || s.AbandonedTotal != want {
 				t.Fatalf("callbacks after the release %+v", s)
 			}
 			if site == "Save" {

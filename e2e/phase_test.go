@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -164,13 +165,27 @@ func TestChaosStartupFrames(t *testing.T) {
 	}
 }
 
-// TestChaosAlarmAckLoss loses every other RTA ACK and every other RTA
-// DATA PDU in both directions (the alarms of the device and the
-// AlarmAcks of the controller) while the device sends alarms. Every
-// SendAlarm must succeed by retransmission, the controller must see each
-// alarm exactly once, and the AR must survive.
+// TestChaosAlarmAckLoss loses every other RTA ACK, every other RTA DATA
+// PDU, or every third of each, in both directions (the alarms of the
+// device and the AlarmAcks of the controller) while the device sends
+// alarms. Every SendAlarm must succeed by retransmission, the controller
+// must see each alarm exactly once, the AR must survive, and each class
+// impaired must have lost frames.
 func TestChaosAlarmAckLoss(t *testing.T) {
-	for _, classes := range [][]string{{"rta-ack"}, {"rta-data"}, {"rta-ack", "rta-data"}} {
+	// Each class has a counter of its own, which counts its frames in
+	// both directions. One counter shared by both classes locks onto the
+	// exchange: an alarm exchange is DATA, ACK, DATA (the AlarmAck), ACK,
+	// and the frames a loss adds come in the same rhythm, so with every
+	// other frame counted it loses every ACK of an exchange, and with
+	// every third it loses only DATA. A counter per class loses one class
+	// at its own rate whatever the other does, and never two frames of a
+	// class in a row, so every retransmission that follows a loss of its
+	// class passes.
+	for _, c := range []struct {
+		every   int64
+		classes []string
+	}{{2, []string{"rta-ack"}}, {2, []string{"rta-data"}}, {3, []string{"rta-ack", "rta-data"}}} {
+		classes := c.classes
 		t.Run(fmt.Sprint(classes), func(t *testing.T) {
 			base := runtime.NumGoroutine()
 			func() {
@@ -196,9 +211,29 @@ func TestChaosAlarmAckLoss(t *testing.T) {
 					return len(ars) == 1 && ars[0].State == device.ARStateData
 				})
 				ar := cd.ARUUID()
-				// One counter for both directions: every other frame of the
-				// classes is lost, whoever sends it.
-				faults := vnet.Faults{Loss: 1, Match: everyNth(2, classes...)}
+				// One counter per class for both directions: every
+				// c.every-th frame of a class is lost, whoever sends it.
+				// Each lost frame is counted by its class: every class
+				// impaired must lose at least one frame, so that both the
+				// alarm (DATA) and its acknowledgement (ACK) exchanges are
+				// shown to recover when both are impaired.
+				var lostMu sync.Mutex
+				lost := map[string]int{}
+				var nth []func([]byte) bool
+				for _, cl := range classes {
+					nth = append(nth, everyNth(c.every, cl))
+				}
+				faults := vnet.Faults{Loss: 1, Match: func(b []byte) bool {
+					// At most one matcher counts the frame: each takes
+					// only its class.
+					if !slices.ContainsFunc(nth, func(m func([]byte) bool) bool { return m(b) }) {
+						return false
+					}
+					lostMu.Lock()
+					lost[frameClass(b)]++
+					lostMu.Unlock()
+					return true
+				}}
 				eps := []*vnet.Endpoint{dn.ep, cn.ep}
 				for _, ep := range eps {
 					ep.SetFaults(faults)
@@ -236,6 +271,20 @@ func TestChaosAlarmAckLoss(t *testing.T) {
 				if dropped == 0 {
 					t.Fatal("no frame dropped")
 				}
+				// Only the impaired classes lost frames, each at least one;
+				// every alarm above was acknowledged (SendAlarm returned)
+				// and delivered once, so both exchanges recovered.
+				lostMu.Lock()
+				t.Logf("lost %v", lost)
+				for _, cl := range classes {
+					if lost[cl] == 0 {
+						t.Errorf("no %s frame lost (lost %v)", cl, lost)
+					}
+				}
+				if len(lost) != len(classes) {
+					t.Errorf("lost %v, want only %v", lost, classes)
+				}
+				lostMu.Unlock()
 				_ = e.net.Close()
 				_ = ctrl.Close()
 				_ = dev.Close()

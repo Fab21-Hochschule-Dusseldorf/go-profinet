@@ -17,8 +17,9 @@ import (
 )
 
 // TestCallbackFailures: an OnState and an OnAlarm that panic or end their
-// goroutine (runtime.Goexit) do not end the lifecycle or the alarm
-// goroutine: the device reaches Running and its alarm is acknowledged.
+// goroutine (runtime.Goexit) do not end the lifecycle, the alarm
+// goroutine or the notification goroutine: the device reaches Running,
+// its alarm is acknowledged and reported, and the failures are counted.
 func TestCallbackFailures(t *testing.T) {
 	for name, fail := range map[string]func(){"panic": func() { panic("callback") }, "goexit": runtime.Goexit} {
 		t.Run(name, func(t *testing.T) {
@@ -46,8 +47,13 @@ func TestCallbackFailures(t *testing.T) {
 			if err := dev.SendAlarm(ctx, device.Alarm{Type: pnio.AlarmProcess, Slot: 3, Subslot: 1}); err != nil {
 				t.Fatalf("alarm not acknowledged: %v", err)
 			}
-			if states.Load() < 2 || alarms.Load() != 1 {
-				t.Fatalf("%d state calls, %d alarm calls", states.Load(), alarms.Load())
+			for deadline := time.Now().Add(5 * time.Second); states.Load() < 2 || alarms.Load() != 1; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("%d state calls, %d alarm calls", states.Load(), alarms.Load())
+				}
+			}
+			if s := cd.Stats().Notifications; s.Failed < 3 || s.Delivered != 0 {
+				t.Fatalf("notifications %+v", s)
 			}
 		})
 	}
@@ -97,26 +103,27 @@ func TestCloseFromOnState(t *testing.T) {
 			if _, ok := c.Device("dut"); ok {
 				t.Fatal("the device is still on the controller")
 			}
-			if c.Callbacks().AbandonedTotal != 1 {
-				t.Fatalf("callbacks %+v, want the OnState abandoned", c.Callbacks())
+			if s := cd.Stats().Notifications; s.Abandoned != 1 {
+				t.Fatalf("notifications %+v, want the OnState abandoned", s)
 			}
 		})
 	}
 }
 
 // TestCloseAbandonsOnAlarm (C1, C11): Controller.Close returns within its
-// bound while OnAlarm blocks on the AR's alarm goroutine; the callback is
-// then the only goroutine left, counted until it returns.
+// bound while OnAlarm blocks on the device's notification goroutine; the
+// callback is then the only goroutine left, counted as abandoned.
 func TestCloseAbandonsOnAlarm(t *testing.T) {
 	before := leakcheck.Snapshot()
 	gate, entered := make(chan struct{}), make(chan struct{})
-	var c *Controller
+	var cd *Device
 	t.Run("close", func(t *testing.T) {
 		n := newNet(t)
-		c, _ = n.controller(func(cfg *Config) { cfg.CloseTimeout = 50 * time.Millisecond })
+		c, _ := n.controller(func(cfg *Config) { cfg.CloseTimeout = 50 * time.Millisecond })
 		dev, _ := n.device(devIP)
 		var once sync.Once
-		cd, err := c.AddDevice(DeviceConfig{StationName: "dut", Model: testModel(),
+		var err error
+		cd, err = c.AddDevice(DeviceConfig{StationName: "dut", Model: testModel(),
 			OnAlarm: func(AlarmEvent) {
 				once.Do(func() { close(entered) })
 				<-gate
@@ -151,8 +158,8 @@ func TestCloseAbandonsOnAlarm(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("Close waits for OnAlarm")
 		}
-		if s := c.Callbacks(); s.Abandoned != 1 {
-			t.Fatalf("callbacks %+v", s)
+		if s := cd.Stats().Notifications; s.Abandoned != 1 {
+			t.Fatalf("notifications %+v", s)
 		}
 	})
 	isCallback := func(g leakcheck.Goroutine) bool { return strings.Contains(g.Stack, "TestCloseAbandonsOnAlarm") }
@@ -165,7 +172,7 @@ func TestCloseAbandonsOnAlarm(t *testing.T) {
 	if left := leakcheck.Wait(before, leakcheck.Grace); len(left) != 0 {
 		t.Fatalf("after OnAlarm returned: %s", leakcheck.Report(left))
 	}
-	if s := c.Callbacks(); s.Running != 0 || s.AbandonedTotal != 1 {
-		t.Fatalf("callbacks %+v", s)
+	if s := cd.Stats().Notifications; s.Abandoned != 1 || s.Delivered != 0 {
+		t.Fatalf("notifications %+v", s)
 	}
 }

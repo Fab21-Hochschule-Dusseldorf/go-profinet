@@ -964,19 +964,18 @@ func TestResponderGetSet(t *testing.T) {
 		t.Fatalf("stats %+v", s)
 	}
 	// A response that does not encode is logged.
-	st.mu.Lock()
-	st.id.NameOfStation = strings.Repeat("n", MaxDataLen)
-	st.mu.Unlock()
+	// The station tells the responder of a change other than a Set.
+	big := st.Identity()
+	big.NameOfStation = strings.Repeat("n", MaxDataLen)
+	r.SetIdentity(big)
 	if _, ok := call(devMAC, &Frame{Service: ServiceGet, Blocks: []Block{{ID: DeviceName}}}); ok {
 		t.Fatal("oversize response sent")
 	}
-	if !log.has("ERROR dcp: encode Get response") {
-		t.Fatalf("log %v", log.msgs)
-	}
+	waitFor(t, "log line", func() bool { return log.has("ERROR dcp: encode Get response") })
 	// A response that exceeds the MTU of the port is logged.
-	st.mu.Lock()
-	st.id.NameOfStation = strings.Repeat("n", 300)
-	st.mu.Unlock()
+	big = st.Identity()
+	big.NameOfStation = strings.Repeat("n", 300)
+	r.SetIdentity(big)
 	if _, ok := call(devMAC, &Frame{Service: ServiceGet, Blocks: []Block{{ID: DeviceName}}}); ok {
 		t.Fatal("response beyond the MTU sent")
 	}
